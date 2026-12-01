@@ -11,5 +11,6 @@
 - Numeric formats are display settings only: integer, decimal, and percentage must preserve the original source values and calculation precision. Decimal display and the default decimal setting allow 1–8 decimal places; integer display uses 0.
 - UI terminology: the second sidebar is the toolbar; the right sidebar is the properties sidebar. Filter controls are added from the toolbar, appear on the canvas, and are configured in the properties sidebar after selection.
 - Filtering is controlled exclusively through toolbar-added canvas filters. Do not expose per-chart filter modes or apply legacy hidden filter conditions.
+- Exception: a chart may exclude specific values of the text/date dimensions it currently uses ("排除维值" in the properties sidebar, `config.excludedValues`). This is a visible per-chart data-scope setting, not a filter; exclusions on fields the chart no longer uses must not apply.
 - Filter controls can use only text and date dimensions, never numeric fields. This applies to field choices, cascading defaults, and restored saved filters.
 - All data lists use pagination with 10 rows per page.

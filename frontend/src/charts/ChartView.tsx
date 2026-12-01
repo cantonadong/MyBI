@@ -20,6 +20,7 @@ export function ChartView({ config, rows, page = 0, pageSize = 10, onPageChange,
     let chart: echarts.ECharts | undefined;
     let selected: Record<string, boolean> | undefined;
     let legendScrollIndex = 0;
+    let axisFullLabel: ((value: unknown) => string) | undefined;
     const context = document.createElement('canvas').getContext('2d');
     if (context) context.font = '12px sans-serif';
     const update = () => {
@@ -29,6 +30,7 @@ export function ChartView({ config, rows, page = 0, pageSize = 10, onPageChange,
       if (config.type === 'map' && config.mapGeoJSON) echarts.registerMap(mapName, config.mapGeoJSON as any);
       const option = optionFor(config, rows, mapName, { width: chart.getWidth(), height: chart.getHeight(), measureText: context ? text => context.measureText(text).width : undefined });
       if (!latest.current.animate) (option as { animation?: boolean }).animation = false;
+      axisFullLabel = option._axisFullLabel; delete option._axisFullLabel;
       if (selected) option.legend.selected = selected;
       const partial = selected && Object.values(selected).some(value => !value);
       if (option.legend.orient === 'vertical') option.legend.scrollDataIndex = legendScrollIndex;
@@ -52,6 +54,12 @@ export function ChartView({ config, rows, page = 0, pageSize = 10, onPageChange,
         update();
       });
       chart.on('legendscroll', (event: any) => { legendScrollIndex = event.scrollDataIndex; });
+      // Truncated category axis labels: hovering shows the full text as a tooltip.
+      chart.on('mouseover', (event: any) => {
+        if (!ref.current || !axisFullLabel || !['xAxis', 'yAxis'].includes(event.componentType) || event.targetType !== 'axisLabel') return;
+        ref.current.title = axisFullLabel(event.value);
+      });
+      chart.on('mouseout', (event: any) => { if (ref.current && ['xAxis', 'yAxis'].includes(event.componentType)) ref.current.title = ''; });
       chart.on('legendselectall', () => { selected = undefined; update(); });
     }
     catch (e) { setError((e as Error).message); }

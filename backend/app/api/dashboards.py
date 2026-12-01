@@ -61,7 +61,7 @@ def publication_dataset_ids(document: dict) -> list[str]:
             schema = sources.get(chart.get('datasetId'), {}).get('schema') or []
             dimension = config.get('dimension')
             include_annotations = bool(dimension) and any(
-                field.get('name') == dimension and field.get('type') in {'date', 'string'} for field in schema
+                field.get('name') == dimension and field.get('type') in {'date', 'string', 'integer', 'number'} for field in schema
             )
         if config.get('showBaselines') and config.get('type') in baseline_types:
             for field in config.get('baselineFields') or []:

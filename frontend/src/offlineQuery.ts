@@ -37,6 +37,11 @@ function predicate(filter: Filter, index: number, type: string): (row: Value[]) 
     const nulls = value.includes(null), values = value.filter(item => item !== null).map(String);
     return row => row[index] === null ? nulls : values.includes(String(row[index]));
   }
+  // Values excluded from one chart's data (chart properties → excluded dimension values).
+  if (op === 'not_in' && Array.isArray(value)) {
+    const nulls = value.includes(null), values = value.filter(item => item !== null).map(String);
+    return row => row[index] === null ? !nulls : !values.includes(String(row[index]));
+  }
   if (op === 'is_null') return row => row[index] === null;
   throw new Error('Unsupported filter');
 }

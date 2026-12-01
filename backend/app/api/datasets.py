@@ -91,6 +91,9 @@ def convert_preview(preview, overrides, renames=None, field_order=None, confirm_
     def convert(value, kind, field_name):
         if value is None:
             return None
+        # Annotation start / end (date or numeric) accept NULL for an open-ended span.
+        if annotation_fields and kind != 'string' and field_name in {annotation_fields[role] for role in ('start', 'end') if role in annotation_fields} and isinstance(value, str) and value.strip().upper() in {'NULL', '[NULL]', '\\N'}:
+            return None
         if kind == 'string':
             return str(value)
         if value == '':
@@ -125,10 +128,11 @@ def convert_preview(preview, overrides, renames=None, field_order=None, confirm_
                 raise ValueError(f'Invalid integer: {value}; choose decimal to keep fractions')
             return int(number) if kind == 'integer' else number
         if kind == 'date':
-            if annotation_fields and field_name in {annotation_fields['start'], annotation_fields['end']} and isinstance(value, str) and value.strip().upper() in {'NULL', '[NULL]', '\\N'}:
+            bound_names = {annotation_fields[role] for role in ('start', 'end') if role in annotation_fields} if annotation_fields else set()
+            if field_name in bound_names and isinstance(value, str) and value.strip().upper() in {'NULL', '[NULL]', '\\N'}:
                 return None
             try:
-                if annotation_fields and field_name in {annotation_fields['start'], annotation_fields['end']}:
+                if field_name in bound_names:
                     return annotation_date(value)
                 return parse_date(value)
             except ValueError as error:
@@ -161,7 +165,7 @@ def convert_preview(preview, overrides, renames=None, field_order=None, confirm_
 
 
 def preview_payload(preview):
-    return {'schema': [{'name': f.name, 'type': f.type} for f in preview.fields], 'rows': [dict(zip(preview.headers, row)) for row in preview.rows[:5]], 'row_count': len(preview.rows), 'field_formats': infer_formats(preview)}
+    return {'schema': [{'name': f.name, 'type': f.type} for f in preview.fields], 'rows': [dict(zip(preview.headers, map(json_number, row))) for row in preview.rows[:5]], 'row_count': len(preview.rows), 'field_formats': infer_formats(preview)}
 
 
 MONTH_TEXT = re.compile(r'\s*(\d{4})[-/.](\d{1,2})\s*')
@@ -205,27 +209,51 @@ def annotation_date(value):
     return datetime.strptime(text, '%Y/%m/%d').date() if '/' in text else date.fromisoformat(text)
 
 
+def annotation_bound(value):
+    """An annotation start / end: an ISO date string, or a number for numeric axes (offsets such as -7 … 28)."""
+    if isinstance(value, bool):
+        raise ValueError('boolean')
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        # 6 / 8-digit positive integers keep their legacy meaning: yyMMdd / yyyyMMdd dates.
+        if not (isinstance(value, int) and value > 0 and len(str(value)) in {6, 8}):
+            number = float(value) if isinstance(value, (float, Decimal)) else value
+            if isinstance(number, float) and (not math.isfinite(number)):
+                raise ValueError('number')
+            return int(number) if isinstance(number, float) and number.is_integer() else number
+    elif isinstance(value, str) and re.fullmatch(r'[+-]?\d+(?:\.\d+)?', value.strip()) and not (value.strip().isdigit() and len(value.strip()) in {6, 8}):
+        number = float(value.strip())
+        return int(number) if number.is_integer() else number
+    return annotation_date(value).isoformat()
+
+
 def annotation_rows(headers, rows, fields):
-    if not {'start', 'end', 'label'} <= set(fields) or not set(fields) <= {'start', 'end', 'label', 'comment'} or len(fields) != len(set(fields.values())) or set(fields.values()) != set(headers):
-        raise HTTPException(422, '标注必须包含标签、开始日期、结束日期，可选补充说明列')
+    if not {'start', 'label'} <= set(fields) or not set(fields) <= {'start', 'end', 'label', 'comment'} or len(fields) != len(set(fields.values())) or set(fields.values()) != set(headers):
+        raise HTTPException(422, '标注必须包含标签和开始列，可选结束、补充说明列')
     indices = {role: headers.index(name) for role, name in fields.items()}
     result = []
+    kinds = set()
     for row in rows:
         item = {}
         for role in ('start', 'end'):
-            value = row[indices[role]]
+            value = row[indices[role]] if role in indices else None
             if value is None or isinstance(value, str) and value.strip().upper() in {'', 'NULL', '[NULL]', '\\N'}:
                 item[role] = None
             else:
                 try:
-                    item[role] = annotation_date(value).isoformat()
+                    item[role] = annotation_bound(value)
                 except (ValueError, TypeError):
-                    raise HTTPException(422, '标注日期必须为 YYYY-MM-DD、YYYY/M/D 或 NULL') from None
+                    raise HTTPException(422, '标注开始 / 结束必须为日期（YYYY-MM-DD、YYYY/M/D）、数值或 NULL') from None
+                kinds.add(isinstance(item[role], str))
+        if len(kinds) > 1:
+            raise HTTPException(422, '标注开始 / 结束必须全部为日期或全部为数值')
+        # Without an end column every annotation marks a single point (a line on the axis).
+        if 'end' not in indices:
+            item['end'] = item['start']
         label = row[indices['label']]
         if label is None or not str(label).strip():
             raise HTTPException(422, '标注标签不能为空')
-        if item['start'] and item['end'] and item['start'] > item['end']:
-            raise HTTPException(422, '标注开始日期不能晚于结束日期')
+        if item['start'] is not None and item['end'] is not None and item['start'] > item['end']:
+            raise HTTPException(422, '标注开始不能晚于结束')
         result.append({**item, 'label': str(label), **({'comment': str(row[indices['comment']] or '')} if 'comment' in indices else {})})
     return result
 
@@ -239,9 +267,12 @@ def annotation_preview(preview, order):
     fields = dict(zip(order, preview.headers))
     normalized = annotation_rows(preview.headers, preview.rows, fields)
     rows = [list(row) for row in preview.rows]
+    bounds = [role for role in ('start', 'end') if role in fields]
     for row, item in zip(rows, normalized):
-        for role in ('start', 'end'):
-            row[preview.headers.index(fields[role])] = date.fromisoformat(item[role]) if item[role] is not None else None
+        for role in bounds:
+            row[preview.headers.index(fields[role])] = date.fromisoformat(item[role]) if isinstance(item[role], str) else item[role]
+    values = [item[role] for item in normalized for role in bounds if item[role] is not None]
+    bound_kind = 'date' if not values or isinstance(values[0], str) else 'integer' if all(isinstance(value, int) for value in values) else 'number'
     columns = []
     for index, field in enumerate(preview.fields):
         value = rows[0][index]
@@ -250,8 +281,8 @@ def annotation_preview(preview, order):
             kind = 'string'
             for row, item in zip(rows, normalized):
                 row[index] = item['label' if field.name == fields['label'] else 'comment']
-        if field.name in {fields['start'], fields['end']}:
-            kind = 'date'
+        if field.name in {fields[role] for role in bounds}:
+            kind = bound_kind
         columns.append(Column(field.name, kind))
     return TabularPreview(preview.headers, rows, columns, preview.raw_rows)
 
@@ -361,12 +392,16 @@ def publish(name: str, preview, import_method: str = 'paste', filename: str | No
         annotation_merge = any(field.get('annotation_merge') for field in previous_fields.values())
     if annotation_fields:
         normalized = annotation_rows(preview.headers, preview.rows, annotation_fields)
-        if annotation_merge:
+        # Point annotations (no end column) have nothing to merge.
+        if annotation_merge and 'end' in annotation_fields:
             from ..imports.delimited import TabularPreview
             merged = []
-            for item in sorted(normalized, key=lambda item: (item['label'], item['start'] or '', item['end'] or '9999-12-31')):
+            def gap(start, end):
+                # Dates touch when at most one day apart; numeric bounds when they overlap or meet.
+                return (date.fromisoformat(start) - date.fromisoformat(end)).days - 1 if isinstance(start, str) else start - end
+            for item in sorted(normalized, key=lambda item: (item['label'], item['start'] is not None, item['start'] if item['start'] is not None else 0, item['end'] is None, item['end'] if item['end'] is not None else 0)):
                 previous_item = merged[-1] if merged else None
-                adjacent = previous_item and (previous_item['end'] is None or item['start'] is None or (date.fromisoformat(item['start']) - date.fromisoformat(previous_item['end'])).days <= 1)
+                adjacent = previous_item and (previous_item['end'] is None or item['start'] is None or gap(item['start'], previous_item['end']) <= 0)
                 if previous_item and previous_item['label'] == item['label'] and adjacent:
                     previous_item['end'] = None if previous_item['end'] is None or item['end'] is None else max(previous_item['end'], item['end'])
                     if 'comment' in annotation_fields:
@@ -374,7 +409,7 @@ def publish(name: str, preview, import_method: str = 'paste', filename: str | No
                 else:
                     merged.append(dict(item))
             roles = {name: role for role, name in annotation_fields.items()}
-            rows = [[date.fromisoformat(item[roles[name]]) if roles[name] in {'start', 'end'} and item[roles[name]] else item[roles[name]] for name in preview.headers] for item in merged]
+            rows = [[date.fromisoformat(item[roles[name]]) if roles[name] in {'start', 'end'} and isinstance(item[roles[name]], str) else item[roles[name]] for name in preview.headers] for item in merged]
             preview = TabularPreview(preview.headers, rows, preview.fields)
 
     displays = infer_formats(preview)
@@ -385,7 +420,7 @@ def publish(name: str, preview, import_method: str = 'paste', filename: str | No
             displays[field.name] = old['display']
     for field, display in (formats or {}).items():
         validated = display if isinstance(display, DisplayUpdate) else DisplayUpdate.model_validate(display)
-        if not ((types.get(field) in {'number', 'integer'} and validated.kind != 'text' and validated.dateFormat is None and validated.valueLabels is None) or (types.get(field) in {'string', 'date'} and validated.kind == 'text' and (validated.valueLabels is not None or validated.dateFormat is not None) and (types.get(field) == 'date' or validated.dateFormat is None))):
+        if not ((types.get(field) in {'number', 'integer'} and validated.kind != 'text' and validated.dateFormat is None and (validated.valueLabels is None or types.get(field) == 'integer')) or (types.get(field) in {'string', 'date'} and validated.kind == 'text' and (validated.valueLabels is not None or validated.dateFormat is not None) and (types.get(field) == 'date' or validated.dateFormat is None))):
             raise ValueError('显示格式与字段类型不匹配')
         displays[field] = {**displays[field], **validated.model_dump(exclude_none=True)}
     metadata = {b'import_method': import_method.encode(), b'filename': (filename or '').encode()}
@@ -613,7 +648,7 @@ def update_fields(dataset_id: str, request: FieldsUpdate) -> dict:
     if any(not name.strip() or len(name.strip()) > 255 for name in request.display_names.values()):
         raise HTTPException(422, '展示名称不能为空，且不能超过 255 个字符')
     types = {**fields, **request.types}
-    if any(not ((types[name] in {'number', 'integer'} and display.kind != 'text' and display.dateFormat is None and display.valueLabels is None) or (types[name] in {'string', 'date'} and display.kind == 'text' and (display.valueLabels is not None or display.dateFormat is not None) and (types[name] == 'date' or display.dateFormat is None))) for name, display in request.formats.items()):
+    if any(not ((types[name] in {'number', 'integer'} and display.kind != 'text' and display.dateFormat is None and (display.valueLabels is None or types[name] == 'integer')) or (types[name] in {'string', 'date'} and display.kind == 'text' and (display.valueLabels is not None or display.dateFormat is not None) and (types[name] == 'date' or display.dateFormat is None))) for name, display in request.formats.items()):
         raise HTTPException(422, '显示格式与字段类型不匹配')
     changed_types = {name: kind for name, kind in types.items() if kind != fields[name]}
     review_types = {**changed_types, **{name: 'integer' for name, display in request.formats.items() if display.kind == 'integer'}}
@@ -732,6 +767,11 @@ def query_snapshot(dataset_id: str, snapshot_id: str | None):
     return get_pair(dataset_id)[1]
 
 
+def json_number(value):
+    """DECIMAL columns (e.g. PostgreSQL numeric) would serialize as JSON strings; send them as numbers so display formats apply."""
+    return float(value) if isinstance(value, Decimal) else value
+
+
 @router.get("/datasets/{dataset_id}/export-rows")
 def export_rows(dataset_id: str, snapshot_id: str | None = None) -> dict:
     """All rows of a snapshot, typed like chart queries, for the offline interactive page export."""
@@ -740,7 +780,7 @@ def export_rows(dataset_id: str, snapshot_id: str | None = None) -> dict:
     with query_slots, duckdb.connect() as connection:
         connection.execute("SET memory_limit='512MB'")
         cursor = connection.execute('SELECT * FROM ' + interpreted_source(snapshot, types), [snapshot_path(snapshot)])
-        rows = [list(row) for row in cursor.fetchall()]
+        rows = [list(map(json_number, row)) for row in cursor.fetchall()]
     return {'snapshot_id': snapshot.id, 'data_as_of': snapshot.created_at.replace(tzinfo=timezone.utc).isoformat(), 'columns': list(types), 'rows': rows}
 
 
@@ -779,6 +819,13 @@ def view_query(dataset_id: str, request: ViewQuery) -> dict:
             if None in item.value:
                 parts.append(f"{column} IS NULL")
             conditions.append('(' + ' OR '.join(parts) + ')'); parameters.extend(values)
+        elif item.op == "not_in" and isinstance(item.value, list):
+            # Dimension values excluded from a single chart; NULL rows stay unless NULL itself is excluded.
+            values = [value for value in item.value if value is not None]
+            if values:
+                conditions.append(f"({column} IS NULL OR {column} NOT IN ({','.join('?' for _ in values)}))"); parameters.extend(values)
+            if None in item.value:
+                conditions.append(f"{column} IS NOT NULL")
         elif item.op == "is_null":
             conditions.append(f"{column} IS NULL")
         else:
@@ -894,7 +941,7 @@ def view_query(dataset_id: str, request: ViewQuery) -> dict:
         try:
             cursor = connection.execute(sql, [snapshot_path(snapshot), *parameters, *([request.limit] if request.limit is not None else []), request.offset])
             columns = [item[0] for item in cursor.description]
-            rows = [dict(zip(columns, values)) for values in cursor.fetchall()]
+            rows = [dict(zip(columns, map(json_number, values))) for values in cursor.fetchall()]
         finally:
             timer.cancel()
             timer.join()

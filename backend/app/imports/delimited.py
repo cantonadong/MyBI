@@ -62,11 +62,13 @@ def text_field(name: str) -> bool:
     if 'bucket' in name.lower():
         return True
     name = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', name)
-    return bool(re.search(r'(?:^|[^a-z])(?:version|ver)(?:$|[^a-z])|版本', name, re.IGNORECASE))
+    # Whole words only: "day" / "offset" / "rank" are labels (day 1, offset 7, rank 3), while "days" or "today" are not matched.
+    return bool(re.search(r'(?:^|[^a-z])(?:version|ver|offset|day|rank)(?:$|[^a-z])|版本', name, re.IGNORECASE))
 
 
 def infer_type(value: object, raw: object = None, name: str = '') -> str:
-    if text_field(name):
+    # Real dates stay dates even in a column called "day".
+    if text_field(name) and not isinstance(value, date):
         return 'string'
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if isinstance(raw, str) and any(marker in raw.lower() for marker in ['.', 'e', '%']):

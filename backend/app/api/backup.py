@@ -1,0 +1,218 @@
+"""Settings → export everything: one zip with the database (reports, datasets, scheduled tasks, connections, portals,
+users / roles / permissions, profile, comments, published pages), all stored data files and the browser-side settings.
+
+Passwords are never exported: they are removed from the database copy and the key that encrypts them is left out,
+so saved connections and dynamic sources need their passwords entered again after a restore."""
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path, PureWindowsPath
+
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
+
+from ..settings import PROJECT_ROOT, settings
+
+router = APIRouter(prefix='/api/settings')
+FORMAT = 'mybi-backup'
+# Tables whose JSON config may hold an encrypted password.
+PASSWORD_TABLES = ('saved_connections', 'dynamic_sources', 'scheduled_queries')
+# Small settings files kept beside the database; secret.key (password key), logs and temporary previews are excluded.
+DATA_FILES = ('public-access.json', 'manager-locale.txt', 'shared-connections.json')
+
+
+class ExportAll(BaseModel):
+    # Settings kept in the browser (theme, number formats, display, auto-save, language …).
+    local_settings: dict[str, str] = Field(default_factory=dict)
+
+
+def database_path() -> Path:
+    prefix = 'sqlite:///'
+    if not settings.database_url.startswith(prefix):
+        raise HTTPException(422, '当前数据库不支持全部导出')
+    return Path(settings.database_url[len(prefix):])
+
+
+def add_tree(archive: zipfile.ZipFile, root: Path, prefix: str):
+    if not root.exists():
+        return
+    for path in root.rglob('*'):
+        if path.is_file() and not path.name.endswith('.tmp'):
+            archive.write(path, f'{prefix}/{path.relative_to(root).as_posix()}')
+
+
+@router.post('/export-all')
+def export_all(body: ExportAll):
+    handle, zip_path = tempfile.mkstemp(suffix='.zip'); os.close(handle)
+    handle, db_copy = tempfile.mkstemp(suffix='.db'); os.close(handle)
+    try:
+        # A consistent copy even while the app keeps writing, then passwords are stripped from the copy only.
+        # sqlite3's context manager only commits; the connections are closed explicitly so the copy can be zipped / deleted.
+        source, target = sqlite3.connect(database_path()), sqlite3.connect(db_copy)
+        try:
+            source.backup(target)
+            tables = {row[0] for row in target.execute("select name from sqlite_master where type='table'")}
+            for table in PASSWORD_TABLES:
+                if table in tables:
+                    target.execute(f"update {table} set config = json_remove(config, '$.password') where json_valid(config)")
+            target.commit()
+            target.execute('vacuum')  # drop the stripped passwords from free pages too
+        finally:
+            source.close(); target.close()
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('manifest.json', json.dumps({
+                'format': FORMAT, 'version': 1, 'created_at': datetime.now(timezone.utc).isoformat(),
+                'contents': ['database', 'datasets', 'reports', 'snapshots', 'settings'],
+                'local_settings': {key: value for key, value in body.local_settings.items() if key.startswith(('mybi.', 'data-workbench.'))},
+            }, ensure_ascii=False, indent=2))
+            archive.write(db_copy, 'database/mybi.db')
+            add_tree(archive, settings.dataset_root, 'datasets')
+            add_tree(archive, settings.report_root, 'reports')
+            add_tree(archive, settings.snapshot_root, 'snapshots')
+            for name in DATA_FILES:
+                path = PROJECT_ROOT / 'data' / name
+                if path.is_file():
+                    archive.write(path, f'data/{name}')
+    except BaseException:
+        Path(zip_path).unlink(missing_ok=True)
+        raise
+    finally:
+        Path(db_copy).unlink(missing_ok=True)
+    filename = f"MyBI-backup-{datetime.now().strftime('%Y%m%d-%H%M')}.zip"
+    return FileResponse(zip_path, media_type='application/zip', filename=filename, background=BackgroundTask(lambda: Path(zip_path).unlink(missing_ok=True)))
+
+
+# Import: content is merged (rows whose id already exists are kept as they are), settings are replaced.
+# Order matters for references; tables with a unique name map a same-named existing row instead of adding a copy.
+MERGE_TABLES = ('saved_connections', 'departments', 'directory_users', 'roles', 'datasets', 'dataset_snapshots', 'dynamic_sources',
+                'scheduled_queries', 'dashboards', 'published_dashboards', 'report_permissions', 'portals', 'chart_comments')
+UNIQUE_NAMES = {'saved_connections': 'name', 'departments': 'name', 'directory_users': 'username', 'roles': 'name'}
+PRIMARY_KEYS = {'dynamic_sources': 'dataset_id', 'report_permissions': 'report_id'}
+LABELS = {'datasets': 'datasets', 'dashboards': 'reports', 'scheduled_queries': 'scheduled', 'saved_connections': 'connections', 'portals': 'portals',
+          'directory_users': 'users', 'roles': 'roles', 'departments': 'departments', 'chart_comments': 'comments'}
+
+
+def columns(db, schema: str, table: str) -> list[str]:
+    return [row[1] for row in db.execute(f'pragma {schema}.table_info({table})')]
+
+
+@router.post('/import-all')
+async def import_all(file: UploadFile = File(...)):
+    from ..dynamic import cipher
+    from ..storage import write_dataset, write_report
+    handle, zip_path = tempfile.mkstemp(suffix='.zip'); os.close(handle)
+    handle, db_copy = tempfile.mkstemp(suffix='.db'); os.close(handle)
+    copied: list[Path] = []
+    try:
+        with open(zip_path, 'wb') as stream:
+            shutil.copyfileobj(file.file, stream)
+        try:
+            archive = zipfile.ZipFile(zip_path)
+            manifest = json.loads(archive.read('manifest.json'))
+            if manifest.get('format') != FORMAT:
+                raise ValueError
+            with archive.open('database/mybi.db') as source, open(db_copy, 'wb') as target:
+                shutil.copyfileobj(source, target)
+        except (zipfile.BadZipFile, KeyError, ValueError):
+            raise HTTPException(422, '不是有效的 MyBI 全部导出文件') from None
+        names = set(archive.namelist())
+        db = sqlite3.connect(database_path())
+        try:
+            db.execute('attach database ? as backup', (db_copy,))
+            backup_tables = {row[0] for row in db.execute("select name from backup.sqlite_master where type='table'")}
+            # Old id → id on this machine, for rows matched by a unique name; applied to every later row's JSON text.
+            remap: dict[str, str] = {}
+            def rewrite(value):
+                if isinstance(value, str):
+                    for old, new in remap.items():
+                        value = value.replace(old, new)
+                return value
+            counts: dict[str, int] = {}
+            plan: list[tuple[str, list[str], list[tuple]]] = []
+            for table in MERGE_TABLES:
+                if table not in backup_tables:
+                    continue
+                shared = [name for name in columns(db, 'main', table) if name in columns(db, 'backup', table)]
+                key = PRIMARY_KEYS.get(table, 'id')
+                existing = {row[0] for row in db.execute(f'select {key} from main.{table}')}
+                unique = UNIQUE_NAMES.get(table)
+                taken = {row[0]: row[1] for row in db.execute(f'select {unique}, {key} from main.{table}')} if unique else {}
+                rows = []
+                for row in db.execute(f'select {", ".join(shared)} from backup.{table}').fetchall():
+                    item = dict(zip(shared, row))
+                    if item[key] in existing:
+                        continue
+                    if table == 'directory_users' and item.get('is_current'):
+                        continue  # the local account belongs to this machine; its profile is replaced below
+                    if unique and item[unique] in taken:
+                        remap[item[key]] = taken[item[unique]]
+                        continue
+                    item = {name: rewrite(value) for name, value in item.items()}
+                    if table in ('saved_connections', 'dynamic_sources') and isinstance(item.get('config'), str):
+                        config = json.loads(item['config'])
+                        if 'password' not in config and (table == 'saved_connections' or config.get('host')):
+                            config['password'] = cipher().encrypt(b'').decode()  # passwords are never exported
+                        item['config'] = json.dumps(config, ensure_ascii=False)
+                    if 'lease_until' in item:
+                        item['lease_until'], item['lease_token'] = None, None
+                    if table == 'dataset_snapshots':
+                        # Data file: from the dataset folder in the zip, else from the legacy snapshot folder.
+                        target = settings.dataset_root / str(item['dataset_id']) / 'snapshots' / f"{item['id']}.parquet"
+                        source = next((name for name in (f"datasets/{item['dataset_id']}/snapshots/{item['id']}.parquet", f"snapshots/{PureWindowsPath(str(item['storage_uri'])).name}") if name in names), None)
+                        if source is None:
+                            continue
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        if not target.exists():
+                            with archive.open(source) as data, open(target, 'wb') as output:
+                                shutil.copyfileobj(data, output)
+                            copied.append(target)
+                        item['storage_uri'] = str(target.resolve())
+                    rows.append(tuple(item[name] for name in shared))
+                    if unique:
+                        taken[item[unique]] = item[key]
+                plan.append((table, shared, rows))
+                counts[LABELS.get(table, table)] = len(rows)
+            with db:
+                for table, shared, rows in plan:
+                    db.executemany(f'insert into main.{table} ({", ".join(shared)}) values ({", ".join("?" for _ in shared)})', rows)
+                # Settings are replaced: the profile row.
+                if 'user_profile' in backup_tables:
+                    shared = [name for name in columns(db, 'main', 'user_profile') if name in columns(db, 'backup', 'user_profile')]
+                    profile = db.execute(f'select {", ".join(shared)} from backup.user_profile where id = 1').fetchone()
+                    if profile:
+                        db.execute('delete from main.user_profile where id = 1')
+                        db.execute(f'insert into main.user_profile ({", ".join(shared)}) values ({", ".join("?" for _ in shared)})', profile)
+                        values = dict(zip(shared, profile))
+                        clash = db.execute('select 1 from main.directory_users where username = ? and not is_current', (values.get('display_name'),)).fetchone()
+                        if not clash:
+                            db.execute('update main.directory_users set username = ?, email = ? where is_current', (values.get('display_name'), values.get('email', '')))
+            new_datasets = [row[shared.index('id')] for table, shared, rows in plan if table == 'datasets' for row in rows]
+            new_reports = [row[shared.index('id')] for table, shared, rows in plan if table == 'dashboards' for row in rows]
+        finally:
+            db.close()
+        # Settings files are replaced too.
+        for name in DATA_FILES:
+            if f'data/{name}' in names and name != 'shared-connections.json':
+                target = PROJECT_ROOT / 'data' / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(archive.read(f'data/{name}'))
+        archive.close()
+    except BaseException:
+        for path in copied:
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        file.file.close()
+        Path(zip_path).unlink(missing_ok=True)
+        Path(db_copy).unlink(missing_ok=True)
+    for dataset_id in new_datasets:
+        write_dataset(dataset_id, touch=False)
+    for report_id in new_reports:
+        write_report(report_id)
+    return {'counts': counts, 'local_settings': manifest.get('local_settings') or {}}

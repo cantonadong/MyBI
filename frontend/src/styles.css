@@ -154,11 +154,11 @@ button:hover:not(:disabled){border-color:#aebbf2}.primary:hover:not(:disabled),.
 .field-sample>.field-type-issue{color:#b42318;font-weight:600;white-space:normal;overflow-wrap:anywhere}
 
 .toolbar-controls{margin-top:10px}.toolbar-controls button{display:flex;align-items:center;gap:7px;width:100%;padding:6px;font-size:11px;text-align:left}.toolbar-controls svg{width:17px;height:17px;color:#6574d8;flex-shrink:0}.toolbar-controls button:hover{background:var(--ui-hover);color:var(--ui-accent)}
-.filter-control{height:calc(100% - 52px);overflow:auto;padding:0 12px 12px;font-size:12px}.filter-level{margin-bottom:10px}.filter-level>span{display:block;color:var(--ui-text);margin-bottom:5px}.filter-control select,.filter-control input{width:100%;min-height:28px;padding:5px 8px;border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:#fff;color:#182339;font:inherit}.filter-control select:focus-visible,.filter-control input:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}.filter-date-range{display:flex;flex-wrap:wrap;gap:8px}.filter-date-range>label{flex:0 0 auto;color:var(--ui-text)}.filter-date-range input{display:block;box-sizing:border-box;width:112px;margin-top:5px}.filter-tiles{display:flex;flex-wrap:wrap;gap:5px}.filter-tiles button,.filter-clear{padding:5px 9px;min-height:28px}.filter-tiles button[aria-pressed=true]{background:var(--ui-hover);border-color:var(--ui-accent);color:var(--ui-accent)}.filter-clear{margin-top:10px}.filter-hint,.filter-choices small{color:var(--ui-text);font-size:11px;line-height:1.5}.filter-hint{padding:0 10px}.filter-control [role=alert]{color:#b42318}
+.filter-control{height:calc(100% - 52px);overflow:auto;padding:0 12px 12px;font-size:12px}.filter-level{margin:0;min-width:0}.filter-levels-stack>.filter-level+.filter-level{margin-top:10px}.filter-levels{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:8px;width:max-content;max-width:100%}.filter-level>span{display:block;color:var(--ui-text);margin-bottom:5px}.filter-control select,.filter-control input{width:100%;min-height:28px;padding:5px 8px;border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:#fff;color:#182339;font:inherit}.filter-control select:focus-visible,.filter-control input:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}.filter-date-range{display:flex;align-items:center;gap:6px;width:max-content;max-width:100%;color:var(--ui-text)}.filter-date-range input{display:block;box-sizing:border-box;width:112px;flex:none}.filter-tiles{display:flex;flex-wrap:wrap;gap:5px}.filter-tiles button,.filter-clear{padding:5px 9px;min-height:28px}.filter-tiles button[aria-pressed=true]{background:var(--ui-hover);border-color:var(--ui-accent);color:var(--ui-accent)}.filter-hint,.filter-choices small{color:var(--ui-text);font-size:11px;line-height:1.5}.filter-hint{padding:0 10px}.filter-control [role=alert]{color:#b42318}
 
 .property-body textarea{display:block;width:100%;margin-top:6px;padding:7px 8px;resize:vertical;min-height:90px;border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:#fff;color:#182339;font:inherit;font-size:12px}.property-body textarea:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}.property-body label>small{display:block;margin-top:5px;line-height:1.5;color:var(--ui-text)}
 
-.filter-multiselect{border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:#fff}.filter-multiselect summary{padding:5px 8px;min-height:28px;cursor:pointer;overflow-wrap:anywhere}.filter-multiselect summary[aria-disabled=true]{color:#98a2b3;cursor:default}.filter-multiselect-options{max-height:190px;overflow:auto;border-top:1px solid var(--ui-border);padding:5px}.filter-multiselect-options>label{display:flex;align-items:center;gap:7px;margin:0;padding:5px;border-radius:var(--ui-radius);cursor:pointer}.filter-multiselect-options>label:hover{background:var(--ui-hover)}.filter-multiselect-options input[type=checkbox]{width:15px;min-height:0;height:15px;margin:0;padding:0;accent-color:var(--ui-accent);flex-shrink:0}.filter-multiselect-options>button{padding:4px 8px;margin-bottom:4px}
+.filter-multiselect{position:relative;border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:#fff}.filter-multiselect summary{padding:5px 8px;min-height:28px;cursor:pointer;overflow-wrap:anywhere}.filter-multiselect summary[aria-disabled=true]{color:#98a2b3;cursor:default}.filter-multiselect-options{position:absolute;top:calc(100% + 2px);left:-1px;right:-1px;z-index:30;max-height:190px;overflow:auto;border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:#fff;box-shadow:0 6px 18px #2332531f;padding:5px}.filter-multiselect-options>label{display:flex;align-items:center;gap:7px;margin:0;padding:5px;border-radius:var(--ui-radius);cursor:pointer}.filter-multiselect-options>label:hover{background:var(--ui-hover)}.filter-multiselect-options input[type=checkbox]{width:15px;min-height:0;height:15px;margin:0;padding:0;accent-color:var(--ui-accent);flex-shrink:0}.filter-multiselect-options>button{padding:4px 8px;margin-bottom:4px}
 
 .insertion-preview{position:absolute;inset:0;pointer-events:none;z-index:20}.insertion-preview.insertion-under{z-index:0}
 
@@ -212,7 +212,7 @@ button:hover:not(:disabled){border-color:#aebbf2}.primary:hover:not(:disabled),.
 .report-refresh-settings .timezone-select{width:100%;min-width:0}.report-refresh-settings .search-select{width:100%;min-width:0}.report-refresh-settings input[type=time]{width:136px}.report-refresh-settings .search-select-options{left:0;right:0;min-width:0;max-height:220px}
 .import-modal .dynamic-source .source-query-connection{width:50%;grid-template-columns:100px minmax(0,1fr)}
 
-.filter-relative-controls{display:flex;align-items:center;gap:8px}.filter-relative-controls input{width:72px}.filter-relative-controls select{width:auto;min-width:74px}.filter-relative>small{display:block;margin-top:8px;color:var(--ui-text)}
+.filter-relative-controls{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%}.filter-relative-controls input{width:72px}.filter-relative-controls select{width:auto;min-width:74px}.filter-relative>small{display:block;margin-top:8px;color:var(--ui-text)}
 
 .workspace-status>.report-tabs-bottom{flex:1;min-width:0;margin-left:12px;padding:0;border:0;background:transparent;align-self:stretch}.workspace-status .report-tab-item{border-radius:var(--ui-radius);align-self:center}.workspace-status .report-tab-item.active{border-color:var(--ui-border)}.report-tabs .report-tab-add{display:flex;align-items:center;justify-content:center;flex:none;width:auto;height:auto;margin:0;padding:6px 10px;white-space:nowrap}.workspace-status .report-editor-actions{flex-shrink:0}
 .workspace-status>.report-tabs-bottom{flex:0 0 auto;align-self:center}.report-tab-picker{flex:none;width:300px}.report-tab-option{display:flex;align-items:center;gap:4px}.report-tab-options .report-tab-option>button{flex:1;min-width:0;width:auto;background:transparent}.report-tab-options .report-tab-actions{padding:0}.report-tab-options .report-tab-actions button{display:grid;place-items:center;flex:none;grid-template-columns:none;width:24px;height:24px;min-width:24px;padding:3px}.footer-data-controls .import-button.square-add-button,.report-tabs .report-tab-add.square-add-button,.dataset-management-footer .square-add-button{display:inline-grid;place-items:center;flex:0 0 28px;width:28px;height:28px;min-width:28px;min-height:28px;margin:0;padding:0;border-radius:var(--ui-radius);font-size:22px;font-weight:400;line-height:1}
@@ -322,8 +322,43 @@ button:hover:not(:disabled){border-color:#aebbf2}.primary:hover:not(:disabled),.
 .report-tabs-top .report-tab-item.active>button{color:var(--ui-accent);font-weight:600}
 .table-component .table-transposed tbody th{position:sticky;left:0;z-index:1;text-align:left;background:#f5f7fc;color:#64728a;font-weight:600}
 
-.multi-canvas .react-grid-item.title-card{background:transparent;border-color:transparent;box-shadow:none}
+.multi-canvas .react-grid-item:is(.title-card,.filter-card){background:transparent;border-color:transparent;box-shadow:none}
 .app-shell:not(.published-view) .multi-canvas .title-card:hover{background:#fff;border-color:var(--ui-accent)}
+/* Filters use the same insets as title components: the editor header (drag handle and actions only) floats at the
+   usual header position while hovered or focused, so editor and published layouts match and content is centred. */
+/* A filter's grid cell is only its available space: the visible box (insets, hover / selected border) wraps the
+   content shown by the current settings, as narrow and as short as possible, never larger than the cell. */
+.multi-canvas .chart-card.filter-card{padding:0;align-items:stretch;justify-content:flex-start}
+/* Filters keep the normal canvas padding and 8px gaps to other components, and have no inner inset of their own: the
+   controls reach the card (drag / resize) edges. The card is only as tall as its measured content (--filter-content-h,
+   set inline): the remainder of its grid rows stays empty below it, so there is no top / bottom whitespace inside. */
+.multi-canvas .react-grid-item.chart-card.filter-card[style*="--filter-content-h"]:not(.preview-shift){height:var(--filter-content-h)!important}
+.multi-canvas .chart-card.filter-card>.filter-control{display:flex;flex-direction:column;justify-content:flex-start;height:100%}
+/* The card has no border of its own and never clips: control corners stay whole and no scroll arrows appear. The
+   hover / selected frame is an outline just outside the card edges, so it never covers the controls. */
+.multi-canvas .react-grid-item.chart-card.filter-card{border:0;border-radius:0;overflow:visible}
+.multi-canvas .chart-card.filter-card>.filter-control{box-sizing:border-box;width:100%;max-height:none;padding:0;border:0;border-radius:0;overflow:visible}
+.app-shell:not(.published-view) .multi-canvas .react-grid-item.filter-card:is(:hover,.active-card){outline:1px solid var(--ui-accent);outline-offset:1px;border-radius:var(--ui-radius)}
+/* Editor header: drag handle and copy / delete float over the first control line while hovered, never clipped. */
+.multi-canvas .chart-card.filter-card>.card-head{position:absolute;top:0;left:0;right:0;box-sizing:border-box;height:26px;min-height:26px;padding:0 2px;align-items:center;z-index:3;pointer-events:none}
+/* Filter content follows the canvas rhythm (26px rows, 8px gaps): every control line, field name line and tile line is
+   26px and lines are 8px apart, so n lines fill exactly n grid rows and no extra whitespace is left below the filter. */
+.multi-canvas .filter-card .filter-control :is(select,input:not([type=checkbox]),.filter-tiles button){box-sizing:border-box;height:26px;min-height:26px;padding-block:3px}
+.multi-canvas .filter-card .filter-multiselect summary{box-sizing:border-box;height:24px;min-height:24px;padding-block:3px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.multi-canvas .filter-card .filter-tiles{gap:8px 5px}
+.multi-canvas .filter-card .filter-levels-stack>.filter-level+.filter-level{margin-top:8px}
+/* "显示维度名称": the field name sits on the same line, to the left of its control. */
+.multi-canvas .filter-card .filter-level{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
+.multi-canvas .filter-card .filter-level>span{flex:none;height:26px;line-height:26px;margin:0;white-space:nowrap}
+.multi-canvas .filter-card .filter-level>:not(span){flex:1 1 0;min-width:0}
+.multi-canvas .filter-card .filter-level>p[role=alert]{flex-basis:100%;margin:0}
+.multi-canvas .filter-card .filter-level>:is(.filter-date-range,.filter-relative-controls){flex:none}
+.multi-canvas .filter-card>.card-head>*{pointer-events:auto}
+.multi-canvas .filter-card:not(:hover,:focus-within)>.card-head{visibility:hidden}
+.multi-canvas .chart-card.filter-card>.filter-control{flex:0 1 auto;min-height:0}
+/* An open multi-select list floats over the canvas instead of growing the (narrowest-height) filter. */
+.multi-canvas .react-grid-item.filter-card:has(.filter-multiselect[open]){overflow:visible;z-index:30}
+.multi-canvas .filter-card:has(.filter-multiselect[open])>.filter-control{overflow:visible}
 .multi-canvas .chart-card{--card-head-height:28px;display:flex;flex-direction:column;padding-block:var(--card-inset)}
 .multi-canvas .chart-card>.card-head{flex:none;height:var(--card-head-height);min-height:var(--card-head-height);padding:0 var(--card-inset)}
 .multi-canvas .chart-card:not(:is(.title-card,.filter-card,.kpi-card))>.card-head>*{grid-row:1}
@@ -382,3 +417,10 @@ button:hover:not(:disabled){border-color:#aebbf2}.primary:hover:not(:disabled),.
 
 .field-settings-search{display:block;width:100%;height:28px;margin-top:8px}
 .chart-baselines{flex:none;margin:4px var(--card-inset) 0;max-height:30%;overflow:auto;color:var(--ui-text);overflow-wrap:anywhere}
+
+.excluded-values-list{display:flex;flex-direction:column;gap:6px;min-width:0;margin:6px 0;font-size:12px}
+.excluded-values-list label{display:flex;flex-direction:row;align-items:center;gap:6px;min-width:0;margin:0}
+.excluded-values-list label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.excluded-values .table-pagination{justify-content:center}
+.excluded-values-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:#697286}
+.excluded-values-footer button{flex:none}

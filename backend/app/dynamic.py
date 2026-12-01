@@ -236,7 +236,7 @@ def execute_query(config: dict):
                     oids.append(oid)
             if any(not name for name in names) or len(set(names)) != len(names) or len(names) != len(oids):
                 raise HTTPException(422, '查询结果字段名称必须非空且唯一，请为重复字段设置别名')
-            fields = [Column(name, 'string' if text_field(name) else 'integer' if oid in {20, 21, 23} else 'number' if oid in {700, 701, 1700} else 'date' if oid in {1082, 1114, 1184} else 'string') for name, oid in zip(names, oids)]
+            fields = [Column(name, 'string' if text_field(name) and oid not in {1082, 1114, 1184} else 'integer' if oid in {20, 21, 23} else 'number' if oid in {700, 701, 1700} else 'date' if oid in {1082, 1114, 1184} else 'string') for name, oid in zip(names, oids)]
             rows = []
             for row in source:
                 if cancellation and cancellation.is_set():

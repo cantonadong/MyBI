@@ -7,7 +7,8 @@ import { offlineViewQuery, type OfflineData, type OfflineRequest } from './offli
 export type Filter = { sourceId?: string; datasetId?: string; inTitle?: boolean; field: string; op: string; value: unknown };
 export type FilterMode = 'global' | 'local' | 'both';
 export type AnnotationFields = Record<'start' | 'end' | 'label', string> & { comment?: string };
-export type Annotation = { comment?: string; start: string | null; end: string | null; label: string };
+export // start / end: ISO dates, or numbers for numeric axes (e.g. day offsets).
+type Annotation = { comment?: string; start: string | number | null; end: string | number | null; label: string };
 export type Dataset = { baseline_labels?: string[]; baseline_values?: Record<string, number> | Record<string, number>[]; owner?: string | null; updated_at?: string | null; storage_path?: string; local_id?: number; fingerprint?: string; annotation_merge?: boolean; annotation_fields?: Partial<AnnotationFields>; snapshot_id?: string; data_as_of?: string; id: string; name: string; schema: { name: string; type: string; display_name?: string }[]; row_count: number; import_method?: 'paste' | 'upload' | 'dynamic' | null; filename?: string | null; version?: number; field_formats?: FieldFormats; dynamic?: { duration_seconds?: number | null; last_run_at?: string | null; next_run_at?: string | null; last_error?: string | null; refreshing?: boolean; schedule: { enabled: boolean; time: string; timezone: string } } };
 export type Tile = { id: string; tabId?: string; datasetId: string; config: ChartConfig; followFilterIds?: string[]; filterMode: FilterMode; filters: Filter[]; x: number; y: number; w: number; h: number };
 export type ReportTab = { id: string; name: string };
@@ -115,7 +116,8 @@ export function controlFilters(tile: Tile, dataset?: Dataset): Filter[] {
 // Canvas rows are 26px + 8px gap (34px per row). Documents saved before used 60px rows (68px per row): opening one
 // doubles every y / h, which keeps the same pixel layout while allowing half-height filters.
 export const ROW_HEIGHT = 26, ROW_GAP = 8, ROW_UNIT = ROW_HEIGHT + ROW_GAP;
-export const MIN_CHART_ROWS = 6, MIN_FILTER_ROWS = 3, FILTER_DEFAULT_ROWS = 6;
+// Filters, like title components, may shrink to 2 rows; auto-sized filters fit their content height.
+export const MIN_CHART_ROWS = 6, MIN_FILTER_ROWS = 1, FILTER_DEFAULT_ROWS = 4;
 // 24 columns (documents saved with 12 columns double x / w on open; same pixel layout). Charts and filters are at
 // least 1/4 of the canvas wide; a row holds at most 4 side-by-side components.
 export const GRID_COLUMNS = 24, MIN_CHART_COLS = 6, MIN_FILTER_COLS = 6, MAX_ROW_ITEMS = 4;
@@ -264,6 +266,21 @@ export function closeVacatedRows(before: Tile[], after: Tile[], _changedId?: str
     charts = charts.map(chart => chart.y > row ? { ...chart, y: chart.y - 1 } : chart);
   }
   return charts;
+}
+// After a tile gets `rows` shorter, components below it rise into the freed height (top to bottom, at most `rows`,
+// never into another component), so the space a shrinking filter leaves is not wasted. Each component keeps the gap
+// it already had above it: only height freed by the shrink (directly or through components that rose) is taken up.
+export function liftIntoFreedRows(charts: Tile[], shrunkId: string, rows: number): Tile[] {
+  const shrunk = charts.find(chart => chart.id === shrunkId);
+  if (!shrunk || rows <= 0) return charts;
+  const before = charts.map(chart => chart.id === shrunkId ? { ...chart, h: chart.h + rows } : chart);
+  const next = charts.map(chart => ({ ...chart }));
+  const floor = (layout: Tile[], chart: Tile, y: number) => Math.max(0, ...layout.filter(other => other.id !== chart.id && other.y < y && other.x < chart.x + chart.w && other.x + other.w > chart.x).map(other => other.y + other.h));
+  for (const chart of next.filter(item => item.id !== shrunkId && item.y >= shrunk.y + shrunk.h).sort((a, b) => a.y - b.y || a.x - b.x)) {
+    const freed = floor(before, chart, chart.y) - floor(next, chart, chart.y);
+    chart.y -= Math.max(0, Math.min(rows, freed));
+  }
+  return next;
 }
 export function moveGridTile(charts: Tile[], movingId: string, at: { x: number; y: number }, columns: number): Tile[] | null {
   const moving = charts.find(chart => chart.id === movingId);

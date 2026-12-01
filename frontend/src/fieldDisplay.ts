@@ -4,8 +4,11 @@ export type FieldFormats = Record<string, FieldFormat>;
 export const dateFormats = ['yyyy-MM-dd', 'MMM d', 'MMM d, yyyy', 'yyMMdd', 'yyyyMMdd', 'dd/MM/yyyy', 'MM/dd/yyyy', 'yyyy/MM/dd', 'yyyy-MM', 'mmm yy'];
 const numberFormats = new Map<string, Intl.NumberFormat>();
 
+// Currency codes and common metric abbreviations are written in capitals (usd_revenue → USD Revenue).
+const UPPERCASE_WORDS = new Set(['usd', 'eur', 'gbp', 'cny', 'rmb', 'jpy', 'krw', 'hkd', 'twd', 'sgd', 'cad', 'aud', 'nzd', 'inr', 'brl', 'rub', 'id', 'dau', 'wau', 'mau', 'arpu', 'arppu', 'arpdau', 'ltv', 'roi', 'roas', 'cpi', 'cpm', 'cpc', 'ctr', 'cvr', 'ecpm', 'gmv', 'kpi', 'iap', 'iaa', 'ua', 'url', 'api']);
+
 export function titleCase(text: string): string {
-  return text.split(/([_\s]+)/).map((word, index) => index && ['a', 'an', 'the', 'and', 'or', 'but', 'by', 'for', 'per', 'of', 'to', 'in', 'on', 'at', 'as', 'with', 'from', 'via', 'vs'].includes(word.toLowerCase()) ? word.toLowerCase() : word.charAt(0).toUpperCase() + word.slice(1)).join('');
+  return text.split(/([_\s]+)/).map((word, index) => UPPERCASE_WORDS.has(word.toLowerCase()) ? word.toUpperCase() : index &&['a', 'an', 'the', 'and', 'or', 'but', 'by', 'for', 'per', 'of', 'to', 'in', 'on', 'at', 'as', 'with', 'from', 'via', 'vs'].includes(word.toLowerCase()) ? word.toLowerCase() : word.charAt(0).toUpperCase() + word.slice(1)).join('');
 }
 
 export function parseCategoryOrder(text: string): Map<string, number> {
@@ -28,7 +31,9 @@ export function formatBaseline({ label, value, format }: { label: string; value:
 }
 
 export function formatField(value: unknown, format?: FieldFormat, locale = getLocale()): string {
-  const label = format?.valueLabels?.[JSON.stringify(value)];
+  // Labels are keyed by the JSON value; a field whose type changed between number and text ("1" vs 1) still matches.
+  const labels = format?.valueLabels;
+  const label = labels?.[JSON.stringify(value)] ?? (labels && (typeof value === 'number' ? labels[JSON.stringify(String(value))] : typeof value === 'string' && /^\s*[+-]?\d+(\.\d+)?\s*$/.test(value) ? labels[String(Number(value))] : undefined));
   if (label?.trim()) return label.trim();
   if (value === null || value === undefined) return 'NULL';
   if (format?.dateFormat && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value)) {

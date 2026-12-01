@@ -92,13 +92,19 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
   const formatField = (value: unknown, format?: FieldFormat) => fieldValue(value, format, locale);
   const formatValue = (value: number, format: ChartConfig['format']) => valueString(value, format, locale);
   const categoryLabels = new Map<string, string>();
+  // Two axis dimensions on a vertical chart: a grouped axis (inner values under the bars, the outer value in bold below
+  // each group, groups separated by an empty gap category) instead of "outer / inner" labels.
+  let axisGroups: { inner: Map<string, string>; outer: Map<string, string>; gaps: Set<string> } | undefined;
   if (['bar', 'line', 'area', 'mixed'].includes(c.type) && (c.dimensions?.length || 0) > 1) {
     const dimensions = c.dimensions!;
     let key = '__dw_category';
     while (rows.some(row => key in row) || dimensions.includes(key) || key in (c.fieldFormats || {})) key += '_';
+    if (dimensions.length === 2 && !c.horizontal) axisGroups = { inner: new Map(), outer: new Map(), gaps: new Set() };
     rows = rows.map(row => {
       const category = JSON.stringify(dimensions.map(field => row[field] ?? null));
       categoryLabels.set(category, dimensions.map(field => formatField(row[field], c.fieldFormats?.[field])).join(' / '));
+      axisGroups?.outer.set(category, formatField(row[dimensions[0]], c.fieldFormats?.[dimensions[0]]));
+      axisGroups?.inner.set(category, formatField(row[dimensions[1]], c.fieldFormats?.[dimensions[1]]));
       return { ...row, [key]: category };
     });
     c = { ...c, dimension: key };
@@ -123,6 +129,30 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
     const dimension = c.dimension;
     const categories = new Set([...new Set(rows.map(row => categoryName(row[dimension])))].slice(0, c.labelLimit));
     rows = rows.filter(row => categories.has(categoryName(row[dimension])));
+  }
+  // Grouped axis: runs of consecutive categories with the same outer value form a group; an empty gap row (no values)
+  // goes between groups. groupSpans holds each group's first / last category index for the bold outer label.
+  const groupSpans: { label: string; from: number; to: number }[] = [];
+  if (axisGroups && rows.length) {
+    const key = c.dimension!, legend = c.legendField;
+    const spaced: Row[] = [];
+    let index = -1, seen = new Set<string>();
+    rows.forEach(row => {
+      const category = String(row[key]), outer = axisGroups!.outer.get(category) ?? '';
+      if (!seen.has(category)) {
+        const last = groupSpans[groupSpans.length - 1];
+        if (last && last.label !== outer) {
+          const gap = '__dw_gap_' + groupSpans.length;
+          axisGroups!.gaps.add(gap); categoryLabels.set(gap, '');
+          spaced.push({ [key]: gap, ...(legend ? { [legend]: rows[0][legend] } : {}) });
+          index++;
+        }
+        seen.add(category); index++;
+        if (last && last.label === outer) last.to = index; else groupSpans.push({ label: outer, from: index, to: index });
+      }
+      spaced.push(row);
+    });
+    rows = spaced;
   }
   const option = buildOption(c, rows, mapName, locale);
   const legendObjects = ['pie', 'funnel'].includes(c.type) ? option.series[0].data : option.series;
@@ -214,6 +244,24 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
   if (c.type === 'histogram') option.xAxis.axisLabel = { formatter: (value: unknown) => String(value).includes('–') ? String(value).split('–').map(part => formatted(Number(part), primary)).join('–') : formatted(Number(value), primary) };
   if (categoryAxis?.type === 'category') categoryAxis.axisLabel = { ...categoryAxis.axisLabel, hideOverlap: !c.axisLabelDensity || c.axisLabelDensity === 'auto', rotate: c.axisLabelRotate && !c.horizontal ? 45 : 0, interval: !c.axisLabelDensity || c.axisLabelDensity === 'auto' ? 'auto' : c.axisLabelDensity === 'all' ? 0 : Number(c.axisLabelDensity) };
   if (c.axisLabelRotate && option.grid) option.grid.bottom = Math.max(Number(option.grid.bottom) || 55, 95);
+  let groupLabelSeries: any;
+  if (axisGroups && groupSpans.length && categoryAxis?.type === 'category' && option.grid) {
+    const groups = axisGroups;
+    categoryAxis.axisLabel = { ...categoryAxis.axisLabel, formatter: (value: unknown) => groups.gaps.has(String(value)) ? '' : groups.inner.get(String(value)) ?? category(value, dimension) };
+    categoryAxis.axisTick = { show: false };
+    const labelOffset = c.axisLabelRotate ? 75 : 30;
+    option.grid.bottom = (Number(option.grid.bottom) || 55) + 22;
+    // Added after the per-series label / tooltip setup below, which must not touch this helper series.
+    groupLabelSeries = {
+      type: 'custom', silent: true, clip: false, z: 0, tooltip: { show: false },
+      data: groupSpans.map(span => [span.from, span.to]), encode: { x: [0, 1], y: [], tooltip: [] },
+      renderItem: (params: any, api: any) => {
+        const span = groupSpans[params.dataIndex], grid = params.coordSys;
+        const first = api.coord([0, 0])[0], step = categoryAxis.data.length > 1 ? api.coord([1, 0])[0] - first : grid.width;
+        return { type: 'text', style: { x: first + (span.from + span.to) / 2 * step, y: grid.y + grid.height + labelOffset, text: span.label, fill: '#1f2937', fontSize: 12, fontWeight: 700, align: 'center', verticalAlign: 'middle' } };
+      },
+    };
+  }
   if (c.highlightWeekends && option.xAxis?.type === 'category') {
     option.xAxis.splitArea = { show: true, interval: 0, areaStyle: { color: option.xAxis.data.map((value: unknown) => {
       if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:$|T)/.test(value)) return 'transparent';
@@ -324,17 +372,47 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
       };
     }
   }
+  if (groupLabelSeries) option.series.push(groupLabelSeries);
+  // Category labels fit the space available automatically: longer ones end in "…" and show the full text on hover
+  // (ChartView). Vertical charts give each label its category slot (at least 60px, so short dates are never cut and
+  // dense axes still thin out by interval); horizontal charts give the left labels up to 30% of the width (≤ 160px)
+  // and size the left margin to the labels actually shown, so bars start right after them.
+  if (categoryAxis?.type === 'category' && typeof categoryAxis.axisLabel?.formatter === 'function' && option.grid) {
+    const full = categoryAxis.axisLabel.formatter as (value: unknown) => string;
+    const measure = (text: string) => size.measureText ? size.measureText(text) : Array.from(text).length * 7;
+    const texts: string[] = (categoryAxis.data || []).map((value: unknown) => String(full(value) ?? ''));
+    const longestText = Math.max(0, ...texts.map(measure));
+    let limit: number;
+    if (c.horizontal) {
+      limit = Math.max(40, Math.min(160, size.width * .3));
+      option.grid.left = Math.min(limit, longestText) + 16;
+    } else if (c.axisLabelRotate) limit = 120;
+    else {
+      const plot = size.width - (Number(option.grid.left) || 65) - (Number(option.grid.right) || 30);
+      limit = Math.max(60, plot / Math.max(1, texts.length) - 6);
+    }
+    categoryAxis.axisLabel = { ...categoryAxis.axisLabel, triggerEvent: true, width: limit, overflow: 'truncate', ellipsis: '…' };
+    option._axisFullLabel = (value: unknown) => { const text = String(full(value) ?? ''); return measure(text) > limit ? text : ''; };
+  }
   if (c.annotations?.length && option.xAxis?.type === 'category' && !c.horizontal) {
     // Day or month categories (2026-01-15, 2026/1/15, 2026-01): a month stands for its first day, so daily
     // annotations still land inside the month bucket on monthly charts.
-    const dates = option.xAxis.data.map((value: unknown) => { const match = typeof value === 'string' ? /^\s*(\d{4})[-/.](\d{1,2})(?:[-/.](\d{1,2}))?(?:\s*$|[T ])/.exec(value) : null; return match ? Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3] || 1)) : NaN; });
+    // Numeric annotations (start / end are numbers) mark numeric categories such as day offsets -7 … 28.
+    const numericAnnotations = c.annotations.some(item => typeof item.start === 'number' || typeof item.end === 'number');
+    const annotationItems = c.annotations.filter(item => [item.start, item.end].every(value => value == null || (typeof value === 'number') === numericAnnotations));
+    const bound = (value: string | number) => typeof value === 'number' ? value : Date.parse(value);
+    const boundText = (value: string | number | null) => value == null ? '…' : typeof value === 'number' ? category(value, c.dimension || '') : value;
+    const dates = option.xAxis.data.map((value: unknown) => {
+      if (numericAnnotations) return typeof value === 'number' ? value : typeof value === 'string' && /^\s*[+-]?\d+(\.\d+)?\s*$/.test(value) ? Number(value) : NaN;
+      const match = typeof value === 'string' ? /^\s*(\d{4})[-/.](\d{1,2})(?:[-/.](\d{1,2}))?(?:\s*$|[T ])/.exec(value) : null; return match ? Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3] || 1)) : NaN;
+    });
     const ascending = dates.every((value: number, index: number) => Number.isFinite(value) && (!index || value >= dates[index - 1]));
     const descending = dates.every((value: number, index: number) => Number.isFinite(value) && (!index || value <= dates[index - 1]));
     if (dates.length && (ascending || descending)) {
       const minimum = Math.min(...dates), maximum = Math.max(...dates);
       const chronological = dates.map((date: number, index: number) => ({ date, index })).sort((a: any, b: any) => a.date - b.date);
       // The last point stands for its whole bucket (e.g. 10-01 = all of October), so annotations starting inside it still show.
-      const lastBucketEnd = maximum + Math.max(0, chronological.length > 1 ? maximum - chronological[chronological.length - 2].date - 864e5 : 0);
+      const lastBucketEnd = numericAnnotations ? maximum : maximum + Math.max(0, chronological.length > 1 ? maximum - chronological[chronological.length - 2].date - 864e5 : 0);
       const positionAt = (date: number) => {
         const index = chronological.findIndex((item: any) => item.date >= date);
         if (index < 0) {
@@ -347,13 +425,19 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
         return before.index + (after.index - before.index) * (date - before.date) / (after.date - before.date);
       };
       const lanes: number[] = [];
-      const spans = c.annotations.flatMap((item, index) => {
-        const single = item.start && item.start === item.end;
-        const start = item.start ? Date.parse(item.start) : minimum, end = c.annotationStyle === 'start' ? start : item.end ? Date.parse(item.end) : maximum;
+      // Bounds may be 0 (e.g. release day), so presence is checked with != null, never truthiness.
+      // Numeric point annotations (no end, e.g. -7 Before 7d, 0 Release Date, 7 1w) shown as ranges: each one colours
+      // the axis from its point up to the next annotation point (the last one to the axis end), like date ranges.
+      const pointStarts = numericAnnotations ? [...new Set(annotationItems.filter(item => item.start != null && item.start === item.end).map(item => item.start as number))].sort((a, b) => a - b) : [];
+      const items = c.annotationStyle === 'start' || !numericAnnotations ? annotationItems : annotationItems.map(item => item.start != null && item.start === item.end ? { ...item, end: pointStarts.find(value => value > (item.start as number)) ?? Math.max(maximum, item.start as number) } : item);
+      const spans = items.flatMap((item, index) => {
+        const single = item.start != null && item.start === item.end;
+        const start = item.start != null ? bound(item.start) : minimum, end = c.annotationStyle === 'start' ? start : item.end != null ? bound(item.end) : maximum;
         if (end < minimum || start > lastBucketEnd) return [];
-        const edge = single && c.annotationStyle !== 'start' ? 0 : .5 * (ascending ? 1 : -1);
-        const sharedStart = item.start && c.annotations!.some(other => other !== item && (c.annotationStyle === 'start' ? (!other.start || other.start <= item.start!) && (!other.end || other.end >= item.start!) : other.end === item.start));
-        const sharedEnd = item.end && c.annotations!.some(other => other !== item && other.start === item.end);
+        // Numeric categories are exact points, so a start line sits on its category, not on the bucket's left edge.
+        const edge = single && c.annotationStyle !== 'start' || numericAnnotations && c.annotationStyle === 'start' ? 0 : .5 * (ascending ? 1 : -1);
+        const sharedStart = item.start != null && items.some(other => other !== item && (c.annotationStyle === 'start' ? (other.start == null || other.start <= item.start!) && (other.end == null || other.end >= item.start!) : other.end === item.start));
+        const sharedEnd = item.end != null && items.some(other => other !== item && other.start === item.end);
         const from = positionAt(Math.max(minimum, start)) - (sharedStart ? 0 : edge), to = c.annotationStyle === 'start' ? from : positionAt(Math.min(lastBucketEnd, end)) + (sharedEnd ? 0 : edge);
         return [{ ...item, startBoundary: start, endBoundary: end, from: Math.min(from, to), to: Math.max(from, to), color: chartColors(c)[index % chartColors(c).length], lane: 0 }];
       }).sort((a, b) => a.from - b.from || a.to - b.to);
@@ -368,15 +452,15 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
       if (visibleLanes) {
         option.grid.top = Math.max(Number(option.grid.top) || 25, 8 + visibleLanes * laneHeight);
         option.series.push({
-          type: 'custom', silent: false, clip: false, z: 0, tooltip: { show: true, trigger: 'item', renderMode: 'richText', borderRadius: 6, formatter: (params: any) => { const span = spans[params.dataIndex]; return [span.label, `${span.start || '…'} – ${span.end || '…'}`, span.comment].filter(Boolean).join('\n'); } },
+          type: 'custom', silent: false, clip: false, z: 0, tooltip: { show: true, trigger: 'item', renderMode: 'richText', borderRadius: 6, formatter: (params: any) => { const span = spans[params.dataIndex]; return [span.label, span.start != null && span.start === span.end ? boundText(span.start) : `${boundText(span.start)} – ${boundText(span.end)}`, span.comment].filter(Boolean).join('\n'); } },
           data: spans.map(span => [span.from, span.to]), encode: { x: [0, 1], y: [], tooltip: [] },
           renderItem: (params: any, api: any) => {
             const span = spans[params.dataIndex], grid = params.coordSys;
             const first = api.coord([0, 0])[0];
             const step = dates.length > 1 ? api.coord([1, 0])[0] - first : grid.width;
             const coordinate = (position: number) => Math.max(grid.x, Math.min(grid.x + grid.width, first + position * step));
-            if (c.annotationStyle === 'start' || span.start && span.start === span.end) {
-              const date = span.start ? Date.parse(span.start) : NaN;
+            if (c.annotationStyle === 'start' || span.start != null && span.start === span.end) {
+              const date = span.start != null ? bound(span.start) : NaN;
               if (!Number.isFinite(date) || date < minimum || date > lastBucketEnd) return { type: 'group', children: [] };
               const x = coordinate(c.annotationStyle === 'start' ? span.from : positionAt(date));
               return { type: 'group', children: [
@@ -393,8 +477,8 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
               { type: 'rect', shape: { x, y: top, width, height: 20, r: 3 }, style: { fill: span.color, opacity: .18 } },
               { type: 'text', style: { x: x + width / 2, y: top + 10, text: span.label, fill: span.color, fontSize: 12, fontWeight: 600, align: 'center', verticalAlign: 'middle', width: Math.max(0, width - 8), overflow: 'truncate' } },
             );
-            for (const [bound, boundaryX] of [[ascending ? span.start : span.end, x], [ascending ? span.end : span.start, right]] as const) {
-              if (bound && Date.parse(bound) >= minimum && Date.parse(bound) <= lastBucketEnd) children.push({ type: 'line', shape: { x1: boundaryX, x2: boundaryX, y1: grid.y, y2: grid.y + grid.height }, style: { stroke: span.color, lineWidth: 1, lineDash: [4, 3], opacity: .7 } });
+            for (const [edgeValue, boundaryX] of [[ascending ? span.start : span.end, x], [ascending ? span.end : span.start, right]] as const) {
+              if (edgeValue != null && bound(edgeValue) >= minimum && bound(edgeValue) <= lastBucketEnd) children.push({ type: 'line', shape: { x1: boundaryX, x2: boundaryX, y1: grid.y, y2: grid.y + grid.height }, style: { stroke: span.color, lineWidth: 1, lineDash: [4, 3], opacity: .7 } });
             }
             return { type: 'group', children };
           },
