@@ -181,12 +181,12 @@ def dynamic_slot():
         dynamic_slots.release()
 
 
-def execute(config: dict):
+def execute(config: dict, allow_empty=False):
     with dynamic_slot():
-        return execute_query(config)
+        return execute_query(config, allow_empty)
 
 
-def execute_query(config: dict):
+def execute_query(config: dict, allow_empty=False):
     from .query_core import query_cancel, query_result, query_rows
     cancellation = query_cancel.get()
     if config.get('sync_requires_connection'):
@@ -211,7 +211,8 @@ def execute_query(config: dict):
             statement = 'SELECT * FROM ' + '.'.join('"' + config[key].replace('"', '""') + '"' for key in ('schema_name', 'object_name'))
         with query_result(config, statement, typed=True, read_only=config['mode'] != 'sql') as (result, source):  # SQL runs as written (reads or refresh writes); object reads stay read-only
             names, oids = result['headers'], result['oids']
-            if not result['row_count']:
+            # Import may configure fields from an empty result (the user confirms it); refreshes keep rejecting it.
+            if not result['row_count'] and not allow_empty:
                 raise HTTPException(422, '查询结果为空，请检查 SQL 或数据源')
             if not oids:
                 source = list(source)

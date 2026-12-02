@@ -81,7 +81,8 @@ def infer_formats(preview: TabularPreview) -> dict:
     formats = {}
     for index, field in enumerate(preview.fields):
         numeric = field.type in {'number', 'integer'}
-        raw = (preview.raw_rows or preview.rows)[0][index]
+        sample = preview.raw_rows or preview.rows
+        raw = sample[0][index] if sample else None
         percent = numeric and ((isinstance(raw, str) and raw.strip().endswith('%')) or bool(re.search(r'(?:^|[^a-z0-9])(?:retention|share|pct|percent(?:age)?|ratio|rario|rate)(?:$|[^a-z0-9])', field.name, re.IGNORECASE)))
         decimal = numeric and (field.type != 'integer' or percent or 'per' in field.name.lower())
         decimals = 1 if decimal else 0

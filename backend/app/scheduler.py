@@ -8,7 +8,8 @@ from sqlalchemy import or_, select
 from .db import SessionLocal
 from .dynamic import Schedule, refresh, utc_now
 from .models import Dashboard, DynamicSource
-from .api.scheduled_queries import due_ids, run_query
+from .api.cloud_sync import sync_if_due
+from .api.scheduled_queries import due_ids, report_predecessors_done, run_query
 
 logger = logging.getLogger('mybi.scheduler')
 
@@ -33,7 +34,7 @@ def run(stop: Event):
                     local = now.astimezone(ZoneInfo(plan.timezone))
                     hour, minute = map(int, plan.time.split(':'))
                     due = local.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
-                    if due > local:
+                    if due > local or not report_predecessors_done(report.document, session):
                         continue
                     cutoff = due.astimezone(timezone.utc)
                     candidates = session.scalars(select(DynamicSource.dataset_id).where(
@@ -68,6 +69,10 @@ def run(stop: Event):
                     logger.warning('Scheduled query %s was skipped; it may be running elsewhere.', query_id)
         except Exception:
             logger.exception('Unable to poll scheduled datasets')
+        try:
+            sync_if_due()
+        except Exception:
+            logger.exception('Unable to start cloud sync')
         stop.wait(15)
 
 

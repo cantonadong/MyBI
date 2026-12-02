@@ -8,14 +8,18 @@ export type Filter = { sourceId?: string; datasetId?: string; inTitle?: boolean;
 export type FilterMode = 'global' | 'local' | 'both';
 export type AnnotationFields = Record<'start' | 'end' | 'label', string> & { comment?: string };
 export // start / end: ISO dates, or numbers for numeric axes (e.g. day offsets).
-type Annotation = { comment?: string; start: string | number | null; end: string | number | null; label: string };
+type Annotation = { comment?: string; start: string | number | null; end: string | number | null; label: string; source?: string };
 export type Dataset = { baseline_labels?: string[]; baseline_values?: Record<string, number> | Record<string, number>[]; owner?: string | null; updated_at?: string | null; storage_path?: string; local_id?: number; fingerprint?: string; annotation_merge?: boolean; annotation_fields?: Partial<AnnotationFields>; snapshot_id?: string; data_as_of?: string; id: string; name: string; schema: { name: string; type: string; display_name?: string }[]; row_count: number; import_method?: 'paste' | 'upload' | 'dynamic' | null; filename?: string | null; version?: number; field_formats?: FieldFormats; dynamic?: { duration_seconds?: number | null; last_run_at?: string | null; next_run_at?: string | null; last_error?: string | null; refreshing?: boolean; schedule: { enabled: boolean; time: string; timezone: string } } };
 export type Tile = { id: string; tabId?: string; datasetId: string; config: ChartConfig; followFilterIds?: string[]; filterMode: FilterMode; filters: Filter[]; x: number; y: number; w: number; h: number };
-export type ReportTab = { id: string; name: string };
+// annotationIds: annotation datasets shown on this tab (absent = all of the report's annotation datasets).
+// annotationLinks: per annotation dataset, the canvas filter field and values it follows.
+export type AnnotationLink = { filterId: string; field: string; values: string[] };
+// annotationLabelLinks: per annotation dataset and label, overrides the dataset's link for that label.
+export type ReportTab = { id: string; name: string; annotationIds?: string[]; annotationLinks?: Record<string, AnnotationLink>; annotationLabelLinks?: Record<string, Record<string, AnnotationLink>> };
 export type DatasetFolder = { id: string; name: string; datasetIds: string[] };
 export type CanvasGrid = { columns: number; rows: number };
 export type InsertSide = 'left' | 'right' | 'top' | 'bottom';
-export type Document = { rowScale?: number; colScale?: number; tabs?: ReportTab[]; datasetFolders?: DatasetFolder[]; orderedDatasets?: boolean; showGuides?: boolean; guideType?: 'thirds' | 'quarters' | 'sixths' | 'twelfths'; canvasWidth?: number; refreshSchedule?: { enabled: boolean; time: string; timezone: string }; highlightWeekends?: boolean; charts: Tile[]; filters: Filter[]; datasets: Dataset[]; grid?: CanvasGrid };
+export type Document = { rowScale?: number; colScale?: number; tabs?: ReportTab[]; datasetFolders?: DatasetFolder[]; datasetOwners?: Record<string, string>; orderedDatasets?: boolean; showGuides?: boolean; guideType?: 'thirds' | 'quarters' | 'sixths' | 'twelfths'; canvasWidth?: number; refreshSchedule?: { enabled: boolean; time: string; timezone: string }; highlightWeekends?: boolean; charts: Tile[]; filters: Filter[]; datasets: Dataset[]; grid?: CanvasGrid };
 export type SavedReport = { id: string; pages?: number; published?: boolean; storage_path?: string; local_id?: number; fingerprint?: string; name: string; owner?: string | null; updated_at?: string | null };
 export function chartTitle(config: ChartConfig, dataset?: Dataset, filters: Filter[] = [], locale = getChartLocale()): string {
   if (config.type === 'filter') return config.title || ''; // shown exactly as set in the properties sidebar
@@ -112,6 +116,13 @@ export function controlFilters(tile: Tile, dataset?: Dataset): Filter[] {
   }
   const fields = c.filterStyle === 'cascade' ? c.filterFields || [] : [c.dimension || ''];
   return fields.flatMap(field => dimensions.has(field) && (c.filterValues?.[field]?.length || c.filterRequired) ? [{ ...scope, field, op: 'in', value: c.filterValues?.[field] || [] }] : []);
+}
+// An annotation following a filter hides when the filter selects values and none of them is linked;
+// no selection (all values) or a missing filter keeps it shown.
+export function annotationHidden(link: AnnotationLink | undefined, charts: Tile[], datasets: Dataset[]): boolean {
+  const tile = link?.values.length ? charts.find(chart => chart.id === link.filterId) : undefined;
+  const filter = tile && controlFilters(tile, datasets.find(source => source.id === tile.datasetId)).find(item => item.field === link!.field && item.op === 'in');
+  return !!filter && !(filter.value as unknown[]).some(value => link!.values.includes(String(value ?? 'NULL')));
 }
 // Canvas rows are 26px + 8px gap (34px per row). Documents saved before used 60px rows (68px per row): opening one
 // doubles every y / h, which keeps the same pixel layout while allowing half-height filters.

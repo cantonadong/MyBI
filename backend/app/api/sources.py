@@ -61,7 +61,7 @@ async def query_response(request, config, annotation_order, staged=False):
     def work():
         token = query_cancel.set(cancellation)
         try:
-            preview, duration = execute(config)
+            preview, duration = execute(config, allow_empty=True)
             preview = annotation_preview(preview, annotation_order)
             if cancellation.is_set():
                 raise HTTPException(499, '查询已取消')
@@ -123,7 +123,7 @@ def create_source(body: SourceRequest):
         raise HTTPException(422, '数据集名称不能为空')
     config = stored_config(body)
     execution_config = resolve_connection(config)
-    preview, duration = read_source_preview(body.preview_id, execution_config) if body.preview_id else execute(execution_config)
+    preview, duration = read_source_preview(body.preview_id, execution_config) if body.preview_id else execute(execution_config, allow_empty=True)
     preview = configured_preview(preview, execution_config)
     schedule = body.schedule.model_dump()
     identity = str(uuid4())

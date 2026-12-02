@@ -35,7 +35,10 @@ class SaveDashboard(BaseModel):
                 raise ValueError('报表标签页引用无效')
         if 'refreshSchedule' in document:
             from ..dynamic import Schedule
-            document['refreshSchedule'] = Schedule.model_validate(document['refreshSchedule']).model_dump()
+            # depends_on: predecessor scheduled-task ids, maintained on the scheduled-tasks page.
+            depends = document['refreshSchedule'].get('depends_on') if isinstance(document['refreshSchedule'], dict) else None
+            document['refreshSchedule'] = {**Schedule.model_validate(document['refreshSchedule']).model_dump(),
+                                           'depends_on': [value for value in depends if isinstance(value, str)][:100] if isinstance(depends, list) else []}
         return document
 
 
@@ -95,6 +98,8 @@ def publish_dashboard(dashboard_id: str, body: PublishDashboard):
             raise HTTPException(409, '报表已被其他操作修改，请重新打开后再发布')
         files.enter_context(rollback_files([report_path(dashboard_id, session), settings.report_root / f'{dashboard_id}.json']))
         document = {key: value for key, value in item.document.items() if key not in {'_mybi', 'datasetFolders'}}
+        # Folders stay editor-only; the published page only needs which tab owns a dataset (tab-scoped annotations).
+        document['datasetOwners'] = {dataset_id: folder['id'] for folder in item.document.get('datasetFolders') or [] for dataset_id in folder.get('datasetIds') or []}
         document['datasets'] = publication_datasets(document)
         published = session.get(PublishedDashboard, dashboard_id)
         if not published:

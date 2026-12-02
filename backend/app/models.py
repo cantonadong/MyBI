@@ -71,6 +71,11 @@ class ScheduledQuery(Base):
     last_error: Mapped[str | None] = mapped_column(String(2000), nullable=True)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # The detached runner process of the current run and when it started (both cleared when the run ends).
+    run_pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    run_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Predecessor task ids: a due run waits until each has succeeded since this task's last run.
+    depends_on: Mapped[list] = mapped_column(JSON, default=list)
 
 
 class SavedConnection(Base):

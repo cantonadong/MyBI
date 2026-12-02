@@ -272,6 +272,8 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
   const labelStyle = { color: '#202738', fontWeight: 'normal', textBorderColor: '#fff', textBorderWidth: 3 };
   const labelPosition = c.labelPosition === 'center' ? 'inside' : c.labelPosition && c.labelPosition !== 'auto' ? c.labelPosition : undefined;
   const hideOverlap = !c.labelDensity || c.labelDensity === 'auto';
+  // Combo charts: bar values sit inside the bar top so they don't cover the line's points and labels above.
+  const barLabelPosition = c.type === 'mixed' && option.series.some((series: any) => series.type === 'line') ? (c.horizontal ? 'insideRight' : 'insideTop') : 'outside';
   type LabelRect = { x: number; y: number; width: number; height: number };
   const placedLabels = new Map<string, LabelRect>();
   const layoutLabel = (params: { seriesIndex: number; dataIndex: number; text: string; labelRect: LabelRect }) => {
@@ -320,7 +322,7 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
     ].join('\n');
     series.labelLayout = labelPosition ? { hideOverlap } : cartesian || c.type === 'scatter' ? layoutLabel : { ...series.labelLayout, moveOverlap: c.horizontal ? 'shiftX' : 'shiftY', hideOverlap };
     series.labelLine = { ...series.labelLine, show: true, lineStyle: { ...series.labelLine?.lineStyle, color: '#8790a4', width: 1 } };
-    series.label = { ...series.label, ...labelStyle, show: showLabels, ...(labelPosition ? { position: labelPosition } : series.type === 'bar' ? { position: 'outside' } : {}), formatter: (params: any) => {
+    series.label = { ...series.label, ...labelStyle, show: showLabels, ...(labelPosition ? { position: labelPosition } : series.type === 'bar' ? { position: barLabelPosition } : {}), formatter: (params: any) => {
       if (labelIndices && !labelIndices.has(params.dataIndex)) return '';
       if ((cartesian || (c.labelDensity && c.labelDensity !== 'auto')) && (params.dimensionIndex ?? params.dataIndex) % stride !== 0) return '';
       if (['tree', 'treemap', 'sunburst'].includes(c.type)) return showLabels ? params.name + ': ' + valueText(params.value, true) : params.name;
@@ -441,10 +443,25 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
         const from = positionAt(Math.max(minimum, start)) - (sharedStart ? 0 : edge), to = c.annotationStyle === 'start' ? from : positionAt(Math.min(lastBucketEnd, end)) + (sharedEnd ? 0 : edge);
         return [{ ...item, startBoundary: start, endBoundary: end, from: Math.min(from, to), to: Math.max(from, to), color: chartColors(c)[index % chartColors(c).length], lane: 0 }];
       }).sort((a, b) => a.from - b.from || a.to - b.to);
-      spans.forEach(span => {
-        let lane = lanes.findIndex(end => end < span.from || end === span.from && span.from < span.to);
+      // Lanes are assigned by each label's estimated pixel extent (like a wrapped legend), so labels of nearby
+      // annotations go to separate rows instead of overlapping; range pills widen to fit their full label.
+      const plotLeft = Number(option.grid.left) || 65, plot = Math.max(1, size.width - plotLeft - (Number(option.grid.right) || 30));
+      const gap = option.xAxis.boundaryGap !== false;
+      const xAt = (position: number) => plotLeft + (gap ? (position + .5) * plot / dates.length : position * plot / Math.max(1, dates.length - 1));
+      const textWidth = (text: string) => Math.ceil((size.measureText ? size.measureText(text) : Array.from(text).length * 7) * 1.1);
+      const extents = new Map(spans.map(span => {
+        const point = c.annotationStyle === 'start' || span.start != null && span.start === span.end;
+        const width = textWidth(span.label) + (point ? 8 : 12), from = xAt(span.from), to = xAt(span.to), center = (from + to) / 2;
+        const half = Math.max(point ? 0 : to - from, width) / 2;
+        // Keep labels inside the plot, as drawn.
+        const left = Math.max(plotLeft, Math.min(plotLeft + plot - 2 * half, center - half));
+        return [span, [left, left + 2 * half]] as const;
+      }));
+      [...spans].sort((a, b) => extents.get(a)![0] - extents.get(b)![0]).forEach(span => {
+        const [left, right] = extents.get(span)!;
+        let lane = lanes.findIndex(end => end <= left + .5);
         if (lane < 0) lane = lanes.length;
-        lanes[lane] = span.to; span.lane = lane;
+        lanes[lane] = right; span.lane = lane;
       });
       const laneHeight = 23;
       // shortcut: keep at least 60px for the plot; compact cards may hide excess annotation lanes.
@@ -465,17 +482,18 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
               const x = coordinate(c.annotationStyle === 'start' ? span.from : positionAt(date));
               return { type: 'group', children: [
                 { type: 'line', shape: { x1: x, x2: x, y1: grid.y, y2: grid.y + grid.height }, style: { stroke: span.color, lineWidth: 1, lineDash: [4, 3] } },
-                ...(span.lane < visibleLanes ? [{ type: 'text', style: { x, y: 18 + span.lane * laneHeight, text: span.label, fill: span.color, fontSize: 12, align: 'center', verticalAlign: 'middle' } }] : []),
+                ...(span.lane < visibleLanes ? [{ type: 'text', style: { x: Math.max(grid.x + textWidth(span.label) / 2, Math.min(grid.x + grid.width - textWidth(span.label) / 2, x)), y: 18 + span.lane * laneHeight, text: span.label, fill: span.color, fontSize: 12, align: 'center', verticalAlign: 'middle' } }] : []),
               ] };
             }
             const leftBound = ascending ? span.startBoundary : span.endBoundary, rightBound = ascending ? span.endBoundary : span.startBoundary;
             const x = leftBound >= minimum && leftBound <= lastBucketEnd ? coordinate(span.from) : grid.x;
             const right = rightBound >= minimum && rightBound <= lastBucketEnd ? coordinate(span.to) : grid.x + grid.width;
             const width = right - x, top = 8 + span.lane * laneHeight;
+            const pill = Math.min(grid.width, Math.max(width, textWidth(span.label) + 12)), pillX = Math.max(grid.x, Math.min(grid.x + grid.width - pill, x + width / 2 - pill / 2));
             const children: any[] = [{ type: 'rect', shape: { x, y: grid.y, width, height: grid.height }, style: { fill: span.color, opacity: .09 } }];
             if (span.lane < visibleLanes) children.push(
-              { type: 'rect', shape: { x, y: top, width, height: 20, r: 3 }, style: { fill: span.color, opacity: .18 } },
-              { type: 'text', style: { x: x + width / 2, y: top + 10, text: span.label, fill: span.color, fontSize: 12, fontWeight: 600, align: 'center', verticalAlign: 'middle', width: Math.max(0, width - 8), overflow: 'truncate' } },
+              { type: 'rect', shape: { x: pillX, y: top, width: pill, height: 20, r: 3 }, style: { fill: span.color, opacity: .18 } },
+              { type: 'text', style: { x: pillX + pill / 2, y: top + 10, text: span.label, fill: span.color, fontSize: 12, fontWeight: 600, align: 'center', verticalAlign: 'middle', width: Math.max(0, pill - 8), overflow: 'truncate' } },
             );
             for (const [edgeValue, boundaryX] of [[ascending ? span.start : span.end, x], [ascending ? span.end : span.start, right]] as const) {
               if (edgeValue != null && bound(edgeValue) >= minimum && bound(edgeValue) <= lastBucketEnd) children.push({ type: 'line', shape: { x1: boundaryX, x2: boundaryX, y1: grid.y, y2: grid.y + grid.height }, style: { stroke: span.color, lineWidth: 1, lineDash: [4, 3], opacity: .7 } });

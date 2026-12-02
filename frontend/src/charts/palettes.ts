@@ -1,6 +1,13 @@
 import type { ChartConfig } from './registry';
 
-export const chartPalettes = [
+// Look a theme may carry: page background (every page, canvas included), card background / border / radius, inactive
+// published tab. Themes without it keep the default look.
+export type CanvasSurface = { page: string; card: string; border: string; radius: string; tab: string };
+
+// The first palette is the default theme.
+export const chartPalettes: { id: string; label: string; colors: string[]; surface?: CanvasSurface }[] = [
+  // Warm-grey canvas with blue / orange / green series (from the Epic Store Daily Revenue report).
+  { id: 'warm', label: '暖灰画布', colors: ['#2A78D6', '#EB6834', '#1BAF7A', '#8E6BD1', '#D9A21B', '#D14D86'], surface: { page: '#F6F6F4', card: '#FCFCFB', border: '#E2E1DD', radius: '8px', tab: '#ECEBE7' } },
   { id: 'modern', label: '现代蓝紫', colors: ['#5969F4', '#18A999', '#F2A541', '#8B5CF6', '#E76F9A', '#45A3D9'] },
   { id: 'fresh', label: '清新青绿', colors: ['#169C80', '#4A90D9', '#E5B447', '#8D79C7', '#DC7A72', '#73B6A2'] },
   { id: 'coast', label: '海岸蓝橙', colors: ['#2878B5', '#F29D52', '#4DAF9D', '#9A7BC0', '#D76B78', '#84B6CE'] },
@@ -40,4 +47,11 @@ export function chartColors(config: ChartConfig): string[] {
   if (config.palette === 'random') return config.colors?.length === 64 ? config.colors : randomColors;
   if (config.palette === 'custom' && config.colors?.length) return config.colors;
   return chartPalettes.find(palette => palette.id === config.palette)?.colors || chartPalettes[0].colors;
+}
+
+// CSS variables set on <html> for page backgrounds, cards and published tabs; unknown palettes fall back to the default theme,
+// random / custom palettes keep the default look.
+export function canvasStyle(palette: string): Record<string, string> {
+  const surface = ['random', 'custom'].includes(palette) ? undefined : (chartPalettes.find(item => item.id === palette) || chartPalettes[0]).surface;
+  return surface ? { '--page-bg': surface.page, '--canvas-card': surface.card, '--canvas-border': surface.border, '--canvas-radius': surface.radius, '--canvas-tab': surface.tab } : {};
 }

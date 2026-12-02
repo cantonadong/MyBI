@@ -1,3 +1,12 @@
+# 公司发布规则
+
+用户说「发布到公司」时，执行以下完整流程：
+
+1. 确认本地 `main` 包含本次要发布的全部项目代码和产物，包含 `MyBI.exe`。将尚未提交的发布内容提交到 `main`，登录凭据、环境配置和运行数据留在各自环境。
+2. 使用公司 Git 账号，通过 `company` 远端将本地 `main` 同步到公司项目仓库 `Ninja-Kiwi/NKBI` 的 `main`。公司仓库统一使用 `main`。核对公司远端 `main` 与本地发布提交一致。
+3. 通过 SSH 登录公司服务器，将 `/root/NKBI/app` 更新到已核对的公司 `main` 发布提交，按项目的 Linux 部署流程更新依赖并重启 MyBI 服务。
+4. 核对服务器部署提交与公司 `main` 一致，确认重启后的服务健康检查通过。向用户报告发布提交、服务状态和内网访问地址 `http://192.168.10.21:8000`。
+
 # Project UI rules
 
 - Follow `docs/ui-guidelines.md` (shared UI/UE rules derived from the Reports and Settings pages): reuse its tokens, page layouts, components and feedback patterns for every new page and feature, and add any new shared pattern to it.

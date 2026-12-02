@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, Dataset, json } from './dashboard';
 import { t, useLanguage } from './i18n';
 import { SearchSelect } from './SearchSelect';
+import { confirmAction } from './confirmAction';
 import { formatUpdatedAt, localTimeZone } from './dateTime';
 
 export function queryDuration(seconds?: number | null): string {
@@ -110,7 +111,9 @@ export function DynamicSource({ dataset, onBusy, onPreview, onReady, onQuerying,
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(''), 3000); return () => window.clearTimeout(timer); }, [notice]);
   const change = (patch: Partial<Source>) => { setSource(value => ({ ...value, ...patch })); setChanged(true); setError(''); setNotice(''); setFailedDuration(null); };
   const run = async (action: 'validate' | 'preview') => {
-    if (action === 'preview' && onPreview && previews.has(queryKey)) { onPreview({ ...source, name: source.name || connections.find(connection => connection.id === source.connection_id)?.name || '' }, previews.get(queryKey)!); return; }
+    // An empty result still has fields to configure; the user confirms once before the next step.
+    const confirmEmpty = (value: DynamicSourcePreview) => value.row_count > 0 || confirmAction(t('查询结果为空，只能按返回的字段配置数据集，数据集暂时没有数据。继续配置字段？'));
+    if (action === 'preview' && onPreview && previews.has(queryKey)) { if (!await confirmEmpty(previews.get(queryKey)!)) return; onPreview({ ...source, name: source.name || connections.find(connection => connection.id === source.connection_id)?.name || '' }, previews.get(queryKey)!); return; }
     if (action === 'preview' && dataset && !changed && !previews.has(queryKey) && onExistingPreview) { onExistingPreview(); return; }
     const controller = new AbortController();
     requestController.current = controller;
@@ -126,6 +129,7 @@ export function DynamicSource({ dataset, onBusy, onPreview, onReady, onQuerying,
         previews.set(queryKey, value);
         setValidation(value);
         if (action === 'preview') {
+          if (!await confirmEmpty(value)) return;
           setSource(previous => source.mode === 'sql' ? { ...previous, schema_name: '', object_name: '' } : { ...previous, sql: '' });
           onPreview({ ...source, name: source.name || connections.find(connection => connection.id === source.connection_id)?.name || '' }, value);
         }

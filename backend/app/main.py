@@ -2,17 +2,19 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from .api.datasets import router as datasets_router
-from .db import Base, engine
+from .db import Base, SessionLocal, engine
+from .models import DynamicSource
 from .api.dashboards import router as dashboards_router
 from .api.report_bundle import router as report_bundle_router
 from .api.backup import router as backup_router
+from .api.cloud_sync import router as cloud_sync_router
 from .api.profile import router as profile_router
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from pathlib import Path
 import os
 import duckdb
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, text, update
 from python_calamine import CalamineError
 from contextlib import asynccontextmanager
 from threading import Event, Thread
@@ -33,6 +35,12 @@ async def lifespan(app):
     synchronize_connections()
     materialize_existing()
     public_access.startup()
+    # Scheduled tasks run in detached runner processes that survive a restart: only leases whose runner is gone are stale.
+    # shortcut: dataset refreshes still run in this single process, so their leases left at startup belong to a killed run.
+    from .api.scheduled_queries import release_orphaned_runs
+    release_orphaned_runs()
+    with SessionLocal.begin() as session:
+        session.execute(update(DynamicSource).where(DynamicSource.lease_token.is_not(None)).values(lease_token=None, lease_until=None))
     stop = Event()
     worker = None
     if os.getenv('MYBI_SCHEDULER', 'true').lower() == 'true':
@@ -93,11 +101,19 @@ with engine.begin() as connection:
         connection.execute(text("ALTER TABLE directory_users ADD COLUMN department_ids JSON NOT NULL DEFAULT '[]'"))
     if 'is_current' not in user_columns:
         connection.execute(text('ALTER TABLE directory_users ADD COLUMN is_current BOOLEAN NOT NULL DEFAULT 0'))
+    task_columns = {column['name'] for column in inspect(connection).get_columns('scheduled_queries')}
+    if 'depends_on' not in task_columns:
+        connection.execute(text("ALTER TABLE scheduled_queries ADD COLUMN depends_on JSON NOT NULL DEFAULT '[]'"))
+    if 'run_pid' not in task_columns:
+        connection.execute(text('ALTER TABLE scheduled_queries ADD COLUMN run_pid INTEGER'))
+    if 'run_started_at' not in task_columns:
+        connection.execute(text('ALTER TABLE scheduled_queries ADD COLUMN run_started_at TIMESTAMP'))
     if 'department_ids' not in {column['name'] for column in inspect(connection).get_columns('roles')}:
         connection.execute(text("ALTER TABLE roles ADD COLUMN department_ids JSON NOT NULL DEFAULT '[]'"))
 app.include_router(datasets_router)
 app.include_router(report_bundle_router)
 app.include_router(backup_router)
+app.include_router(cloud_sync_router)
 app.include_router(dashboards_router)
 app.include_router(profile_router)
 app.include_router(sources_router)

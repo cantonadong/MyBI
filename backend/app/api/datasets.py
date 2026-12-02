@@ -206,6 +206,12 @@ def annotation_date(value):
     text = str(value).strip()
     if text.isdigit() and len(text) in {6, 8}:
         return datetime.strptime(('20' + text) if len(text) == 6 else text, '%Y%m%d').date()
+    if re.fullmatch(r'\d{1,2}/\d{1,2}/\d{4}', text):
+        # Spreadsheet exports (US): M/D/YYYY; when the month would be over 12, the value is D/M/YYYY.
+        try:
+            return datetime.strptime(text, '%m/%d/%Y').date()
+        except ValueError:
+            return datetime.strptime(text, '%d/%m/%Y').date()
     return datetime.strptime(text, '%Y/%m/%d').date() if '/' in text else date.fromisoformat(text)
 
 
@@ -242,7 +248,7 @@ def annotation_rows(headers, rows, fields):
                 try:
                     item[role] = annotation_bound(value)
                 except (ValueError, TypeError):
-                    raise HTTPException(422, '标注开始 / 结束必须为日期（YYYY-MM-DD、YYYY/M/D）、数值或 NULL') from None
+                    raise HTTPException(422, '标注开始 / 结束必须为日期（YYYY-MM-DD、YYYY/M/D、M/D/YYYY）、数值或 NULL') from None
                 kinds.add(isinstance(item[role], str))
         if len(kinds) > 1:
             raise HTTPException(422, '标注开始 / 结束必须全部为日期或全部为数值')
@@ -275,7 +281,7 @@ def annotation_preview(preview, order):
     bound_kind = 'date' if not values or isinstance(values[0], str) else 'integer' if all(isinstance(value, int) for value in values) else 'number'
     columns = []
     for index, field in enumerate(preview.fields):
-        value = rows[0][index]
+        value = rows[0][index] if rows else None
         kind = infer_type(_value(value), value, field.name) if isinstance(value, str) else field.type
         if field.name in {fields['label'], fields.get('comment')}:
             kind = 'string'
