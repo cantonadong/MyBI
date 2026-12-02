@@ -3,7 +3,7 @@ import { api, json } from './dashboard';
 import { formatUpdatedAt } from './dateTime';
 import { t } from './i18n';
 
-type SyncState = { url: string; username: string; has_password: boolean; enabled: boolean; running: boolean; last_sync_at?: string | null; last_error?: string | null; last_result?: { merged: Record<string, number>; uploaded: boolean; machines: number } | null };
+type SyncState = { available: boolean; url: string; username: string; has_password: boolean; enabled: boolean; running: boolean; last_sync_at?: string | null; last_error?: string | null; last_result?: { merged: Record<string, number>; uploaded: boolean; machines: number } | null };
 
 // Settings → cloud sync (WebDAV): every 30 minutes when enabled, or on demand.
 export function CloudSync({ onMessage }: { onMessage: (message: string) => void }) {
@@ -23,6 +23,7 @@ export function CloudSync({ onMessage }: { onMessage: (message: string) => void 
       api('/settings/cloud-sync').then(load).catch(() => {});
     } finally { setBusy(''); }
   };
+  if (!state?.available) return null;  // company server: MYBI_CLOUD_SYNC=false
   const result = state?.last_result;
   const merged = result ? Object.values(result.merged).reduce((sum, value) => sum + value, 0) : 0;
   return <>

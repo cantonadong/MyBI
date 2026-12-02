@@ -22,7 +22,7 @@ from xml.etree import ElementTree
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from ..settings import PROJECT_ROOT
+from ..settings import PROJECT_ROOT, settings
 from .backup import build_backup, merge_backup
 
 router = APIRouter(prefix='/api/settings/cloud-sync')
@@ -57,7 +57,7 @@ def write_config(config: dict):
 
 
 def payload(config: dict) -> dict:
-    return {'url': config.get('url', ''), 'username': config.get('username', ''), 'has_password': bool(config.get('password')),
+    return {'available': True, 'url': config.get('url', ''), 'username': config.get('username', ''), 'has_password': bool(config.get('password')),
             'enabled': bool(config.get('enabled')), 'running': running.locked(), 'last_sync_at': config.get('last_sync_at'),
             'last_error': config.get('last_error'), 'last_result': config.get('last_result')}
 
@@ -152,7 +152,7 @@ def sync() -> dict:
 def sync_if_due():
     """Called by the scheduler loop: starts a background sync every 30 minutes (counted from the last attempt)."""
     config = read_config()
-    if not config.get('enabled') or running.locked():
+    if not settings.cloud_sync or not config.get('enabled') or running.locked():
         return
     last = config.get('last_attempt_at')
     if last and datetime.now(timezone.utc) - datetime.fromisoformat(last) < INTERVAL:
@@ -165,14 +165,20 @@ def sync_if_due():
     threading.Thread(target=work, name='mybi-cloud-sync', daemon=True).start()
 
 
+def require_available():
+    if not settings.cloud_sync:
+        raise HTTPException(404, '此版本不提供云同步')
+
+
 @router.get('')
 def get_settings():
-    return payload(read_config())
+    return payload(read_config()) if settings.cloud_sync else {'available': False}
 
 
 @router.put('')
 def save_settings(body: SyncSettings):
     from ..dynamic import cipher
+    require_available()
     url = body.url.strip()
     if not re.fullmatch(r'https://\S+', url):
         raise HTTPException(422, '同步地址必须是 https:// 开头的 WebDAV 地址')
@@ -192,5 +198,6 @@ def save_settings(body: SyncSettings):
 
 @router.post('/run')
 def run_now():
+    require_available()
     sync()
     return payload(read_config())

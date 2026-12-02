@@ -7,6 +7,8 @@
 3. 通过 SSH 登录公司服务器，将 `/root/NKBI/app` 更新到已核对的公司 `main` 发布提交，按项目的 Linux 部署流程更新依赖并重启 MyBI 服务。
 4. 核对服务器部署提交与公司 `main` 一致，确认重启后的服务健康检查通过。向用户报告发布提交、服务状态和内网访问地址 `http://192.168.10.21:8000`。
 
+公司版与个人版是同一份代码，差异只放在服务器环境配置里：公司版不提供云同步（设置 → 导出 → 云同步），由服务器 `/root/NKBI/.env` 的 `MYBI_CLOUD_SYNC=false` 关闭（`deploy/linux/install.sh` 会自动写入），关闭后界面隐藏、接口不可用、不会定时同步。个人电脑不设置该变量，默认开启。
+
 # Project UI rules
 
 - Follow `docs/ui-guidelines.md` (shared UI/UE rules derived from the Reports and Settings pages): reuse its tokens, page layouts, components and feedback patterns for every new page and feature, and add any new shared pattern to it.

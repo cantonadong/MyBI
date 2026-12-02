@@ -910,5 +910,6 @@
   "正在同步，请稍后再试": "A sync is already running. Try again later.",
   "请先填写同步地址、账号和密码": "Enter the sync URL, account and password first.",
   "同步地址必须是 https:// 开头的 WebDAV 地址": "The sync URL must be a WebDAV address starting with https://",
-  "正在保存…": "Saving…"
+  "正在保存…": "Saving…",
+  "此版本不提供云同步": "Cloud sync is not available in this edition."
 }

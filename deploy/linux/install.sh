@@ -26,8 +26,11 @@ PORT=8000
 MYBI_ADMIN_USER=admin
 MYBI_ADMIN_PASSWORD=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
 MYBI_SCHEDULER=true
+MYBI_CLOUD_SYNC=false
 EOF
   chmod 600 "$ROOT/.env"
   echo "Created $ROOT/.env (login: admin / see MYBI_ADMIN_PASSWORD)"
 fi
+# The company server has no cloud sync (personal machines only); older .env files get the switch too.
+grep -q '^MYBI_CLOUD_SYNC=' "$ROOT/.env" || echo 'MYBI_CLOUD_SYNC=false' >> "$ROOT/.env"
 echo "== Done. Start with: bash $APP/deploy/linux/start.sh"
