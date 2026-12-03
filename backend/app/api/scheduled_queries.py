@@ -1,12 +1,13 @@
 import json
 import os
+import re
 import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
 from datetime import datetime, timedelta
-from threading import Thread
-from time import perf_counter
+from threading import Event, Thread
+from time import perf_counter, sleep
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -15,8 +16,8 @@ from sqlalchemy import delete, or_, select, update
 
 from ..db import SessionLocal
 from ..dynamic import SourceConfig, dynamic_slot, execute, next_run, stored_config, utc_iso, utc_now
-from ..query_core import query_result
-from ..models import Dashboard, DynamicSource, ScheduledQuery
+from ..query_core import query_cancel, query_result
+from ..models import Dashboard, DynamicSource, ScheduledQuery, remember_deleted
 from ..settings import settings
 from ..storage import report_path, resource_identity, rollback_files, write_report
 
@@ -26,30 +27,80 @@ router = APIRouter(prefix='/api/scheduled-queries')
 class ScheduledQueryRequest(SourceConfig):
     name: str = Field(min_length=1, max_length=255)
     depends_on: list[str] = Field(default_factory=list, max_length=100)
+    # Downstream nodes (tasks or report refreshes) that wait for this one; None leaves them unchanged.
+    downstream: list[str] | None = Field(default=None, max_length=100)
 
 
-def checked_dependencies(session, query_id, ids):
-    ids = list(dict.fromkeys(ids))
-    graph = {item.id: item.depends_on or [] for item in session.scalars(select(ScheduledQuery))}
-    if any(value not in graph or value == query_id for value in ids):
-        raise HTTPException(422, '前置任务不存在')
-    graph[query_id] = ids
-    pending, seen = list(ids), set()
-    while pending:  # a predecessor chain leading back to this task would never run
-        current = pending.pop()
-        if current == query_id:
-            raise HTTPException(422, '前置任务不能形成循环')
-        if current not in seen:
-            seen.add(current)
-            pending += graph.get(current, [])
-    return ids
+# Upstream/downstream links form one graph whose nodes are scheduled tasks and report refresh schedules
+# ("每日定时查询"). A node's depends_on lists its upstream nodes; downstream is the reverse view.
+def link_graph(session):
+    # A report's own upstream tasks (report_id set) are not nodes: they run inside that report's refresh.
+    tasks = {item.id: item for item in session.scalars(select(ScheduledQuery).where(ScheduledQuery.report_id.is_(None)))}
+    reports = {item.id: item for item in session.scalars(select(Dashboard)) if isinstance(item.document.get('refreshSchedule'), dict)}
+    graph = {key: list(item.depends_on or []) for key, item in tasks.items()}
+    graph.update({key: list(item.document['refreshSchedule'].get('depends_on') or []) for key, item in reports.items()})
+    return tasks, reports, graph
 
 
-def payload(item: ScheduledQuery, session):
+def downstream_map(graph):
+    result = {}
+    for key, values in graph.items():
+        for value in values:
+            result.setdefault(value, []).append(key)
+    return result
+
+
+def apply_links(session, files, node_id, upstream, downstream=None):
+    """Set a node's upstream (and optionally downstream) links, rejecting unknown nodes and cycles; returns its upstream."""
+    tasks, reports, graph = link_graph(session)
+    graph.setdefault(node_id, [])
+    upstream = list(dict.fromkeys(upstream))
+    if any(value not in graph or value == node_id for value in upstream):
+        raise HTTPException(422, '上游任务不存在')
+    graph[node_id] = upstream
+    if downstream is not None:
+        downstream = set(downstream)
+        if any(value not in graph or value == node_id for value in downstream):
+            raise HTTPException(422, '下游任务不存在')
+        for key, values in graph.items():
+            if key != node_id and (key in downstream) != (node_id in values):
+                graph[key] = values + [node_id] if key in downstream else [value for value in values if value != node_id]
+    state = {}
+    def visit(key):  # a chain leading back to a node would never run
+        if state.get(key) == 1:
+            raise HTTPException(422, '上下游不能形成循环')
+        if state.get(key) == 2:
+            return
+        state[key] = 1
+        for value in graph.get(key, []):
+            if value in graph:
+                visit(value)
+        state[key] = 2
+    for key in graph:
+        visit(key)
+    changed = []
+    for key, values in graph.items():
+        if key in tasks and (tasks[key].depends_on or []) != values:
+            tasks[key].depends_on = values
+        elif key in reports and (reports[key].document['refreshSchedule'].get('depends_on') or []) != values:
+            report = reports[key]
+            files.enter_context(rollback_files([report_path(key, session), settings.report_root / f'{key}.json']))
+            report.document = {**report.document, 'refreshSchedule': {**report.document['refreshSchedule'], 'depends_on': values}}
+            report.version += 1
+            changed.append(key)
+    session.flush()
+    for key in changed:
+        write_report(key, session)
+    return upstream
+
+
+def payload(item: ScheduledQuery, session, graph=None):
     # local_id: the short auto-increment ID shown to users (shared sequence with datasets and reports).
+    graph = graph if graph is not None else link_graph(session)[2]
     return {'id': item.id, 'local_id': resource_identity('scheduled', item.id, session).number, 'name': item.name, 'schedule': item.schedule,
             **{key: item.config.get(key) for key in ('connection_id', 'database', 'mode', 'sql', 'schema_name', 'object_name')},
-            'depends_on': item.depends_on or [], 'duration_seconds': item.duration_seconds, 'row_count': item.row_count, 'last_error': item.last_error,
+            'depends_on': [value for value in item.depends_on or [] if value in graph], 'downstream': downstream_map(graph).get(item.id, []),
+            'duration_seconds': item.duration_seconds, 'row_count': item.row_count, 'last_error': item.last_error,
             'last_run_at': utc_iso(item.last_run_at), 'next_run_at': utc_iso(item.next_run_at),
             'running': item.lease_token is not None, 'started_at': utc_iso(item.run_started_at) if item.lease_token else None}
 
@@ -66,15 +117,16 @@ def validated(body: ScheduledQueryRequest):
 @router.get('')
 def list_queries():
     with SessionLocal.begin() as session:
-        return [payload(item, session) for item in session.scalars(select(ScheduledQuery).order_by(ScheduledQuery.name))]
+        graph = link_graph(session)[2]
+        return [payload(item, session, graph) for item in session.scalars(select(ScheduledQuery).where(ScheduledQuery.report_id.is_(None)).order_by(ScheduledQuery.name))]
 
 
 @router.post('', status_code=201)
 def create_query(body: ScheduledQueryRequest):
     config, schedule = validated(body)
-    with SessionLocal.begin() as session:
+    with ExitStack() as files, SessionLocal.begin() as session:
         item = ScheduledQuery(id=str(uuid4()), name=body.name.strip(), config=config, schedule=schedule, next_run_at=next_run(schedule))
-        item.depends_on = checked_dependencies(session, item.id, body.depends_on)
+        item.depends_on = apply_links(session, files, item.id, body.depends_on, body.downstream)
         session.add(item)
         session.flush()
         return payload(item, session)
@@ -83,12 +135,12 @@ def create_query(body: ScheduledQueryRequest):
 @router.put('/{query_id}')
 def save_query(query_id: str, body: ScheduledQueryRequest):
     config, schedule = validated(body)
-    with SessionLocal.begin() as session:
+    with ExitStack() as files, SessionLocal.begin() as session:
         item = session.get(ScheduledQuery, query_id)
         if not item:
             raise HTTPException(404, '定时任务不存在')
         item.name, item.config, item.schedule, item.next_run_at = body.name.strip(), config, schedule, next_run(schedule)
-        item.depends_on = checked_dependencies(session, query_id, body.depends_on)
+        item.depends_on = apply_links(session, files, query_id, body.depends_on, body.downstream)
         return payload(item, session)
 
 
@@ -97,6 +149,7 @@ def delete_query(query_id: str):
     token = claim(query_id)
     with SessionLocal.begin() as session:
         session.execute(delete(ScheduledQuery).where(ScheduledQuery.id == query_id, ScheduledQuery.lease_token == token))
+        remember_deleted(session, 'scheduled', query_id)
         for item in session.scalars(select(ScheduledQuery)):
             if query_id in (item.depends_on or []):
                 item.depends_on = [value for value in item.depends_on if value != query_id]
@@ -126,16 +179,32 @@ def spawn_runner(query_id: str, token: str):
     return process
 
 
-def release(query_id: str, token: str | None, error: str):
-    """Record a run that ended without reporting (runner crashed or vanished)."""
+def release(query_id: str, token: str | None, error: str) -> bool:
+    """Record a run that ended without reporting (runner crashed, vanished or was stopped); True if it was still leased."""
     with SessionLocal.begin() as session:
         item = session.get(ScheduledQuery, query_id)
         if not item or item.lease_token is None or (token and item.lease_token != token):
-            return
+            return False
         finished = utc_now()
-        session.execute(update(ScheduledQuery).where(ScheduledQuery.id == query_id, ScheduledQuery.lease_token == item.lease_token).values(
+        result = session.execute(update(ScheduledQuery).where(ScheduledQuery.id == query_id, ScheduledQuery.lease_token == item.lease_token).values(
             lease_token=None, lease_until=None, run_pid=None, run_started_at=None, last_error=error, last_run_at=finished,
+            duration_seconds=(finished.replace(tzinfo=None) - item.run_started_at.replace(tzinfo=None)).total_seconds() if item.run_started_at else None,
             next_run_at=next_run(item.schedule) if item.next_run_at and item.next_run_at.replace(tzinfo=None) <= finished.replace(tzinfo=None) else item.next_run_at))
+        return result.rowcount == 1
+
+
+def kill_runner(pid: int):
+    """Last resort when a stopped runner does not exit on its own: end it and its children."""
+    if not process_alive(pid):
+        return
+    if os.name == 'nt':
+        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        import signal
+        try:
+            os.killpg(pid, signal.SIGKILL)  # the runner leads its own session (start_new_session)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def process_alive(pid: int | None) -> bool:
@@ -176,6 +245,32 @@ def run_now(query_id: str):
         return payload(session.get(ScheduledQuery, query_id), session)
 
 
+STOP_GRACE_SECONDS = 15
+
+
+@router.post('/{query_id}/stop')
+def stop_query(query_id: str):
+    # Releasing the lease ends the run: the runner notices, cancels its query on the database and exits; one that has
+    # not exited after the grace period is killed.
+    with SessionLocal() as session:
+        item = session.get(ScheduledQuery, query_id)
+        if not item:
+            raise HTTPException(404, '定时任务不存在')
+        token, pid = item.lease_token, item.run_pid
+    if not token or not release(query_id, token, '已手动终止'):
+        raise HTTPException(409, '定时任务未在执行')
+    if pid:
+        def finish():
+            for _ in range(STOP_GRACE_SECONDS * 2):
+                if not process_alive(pid):
+                    return
+                sleep(0.5)
+            kill_runner(pid)
+        Thread(target=finish, daemon=True, name=f'task-stop-{query_id}').start()
+    with SessionLocal.begin() as session:
+        return payload(session.get(ScheduledQuery, query_id), session)
+
+
 def claim(query_id: str, due_only=False):
     now = utc_now()
     token = str(uuid4())
@@ -206,7 +301,30 @@ def execute_claimed(query_id: str, token: str):
             return
         config, schedule, started = item.config, item.schedule, item.run_started_at or utc_now()
     values = {'row_count': None, 'last_error': None, 'duration_seconds': None}
-    _execute_task(config, values)
+    def renew(seconds):  # keep the lease while waiting to retry, so the scheduler does not start the task again
+        with SessionLocal.begin() as session:
+            session.execute(update(ScheduledQuery).where(ScheduledQuery.id == query_id, ScheduledQuery.lease_token == token).values(lease_until=utc_now() + timedelta(seconds=seconds + settings.dynamic_timeout_seconds + 120)))
+    # A stop releases the lease (stop_query); losing it cancels the query here, which also cancels it on the database.
+    cancellation, finished = Event(), Event()
+    def watch_lease():
+        while not finished.wait(1):
+            try:
+                with SessionLocal() as session:
+                    if session.scalar(select(ScheduledQuery.lease_token).where(ScheduledQuery.id == query_id)) != token:
+                        cancellation.set()
+                        return
+            except Exception:
+                pass  # a busy database only delays the check
+    watcher = Thread(target=watch_lease, daemon=True)
+    watcher.start()
+    context = query_cancel.set(cancellation)
+    try:
+        _execute_task(config, values, renew)
+    finally:
+        query_cancel.reset(context)
+        finished.set()
+    if cancellation.is_set():
+        return
     # last_run_at is when the latest run finished (success or failure).
     finished = utc_now()
     values['last_run_at'] = finished
@@ -216,13 +334,39 @@ def execute_claimed(query_id: str, token: str):
         session.execute(update(ScheduledQuery).where(ScheduledQuery.id == query_id, ScheduledQuery.lease_token == token).values(lease_token=None, lease_until=None, run_pid=None, run_started_at=None, next_run_at=next_run(schedule), **values))
 
 
-def _execute_task(config, values):
+SERIALIZABLE_RETRY_DELAYS = (10, 30, 60)  # seconds before each retry
+_OWN_COMMIT = re.compile(r'\b(commit|rollback)\b|(^|;)\s*(end|abort)\s*(transaction|work)?\s*(;|$)', re.IGNORECASE)
+
+
+def _serializable_conflict(error):
+    # Redshift ERROR 1023 "Serializable isolation violation": a concurrent transaction on the same table won and this
+    # one was rolled back. Retrying later is the documented fix.
+    detail = error.detail if isinstance(error, HTTPException) else None
+    message = str(detail.get('message', '') if isinstance(detail, dict) else detail or '')
+    return 'serializable isolation violation' in message.lower()
+
+
+def _execute_task(config, values, renew=None):
     try:
         if config.get('mode') == 'sql':
-            # Tasks run maintenance SQL (DELETE/INSERT) that must commit and may return no rows.
+            # Tasks run maintenance SQL (DELETE/INSERT) that must commit and may return no rows. The script runs as one
+            # transaction, so a serializable conflict rolls all of it back and the whole script can run again — unless
+            # it commits on its own, when an earlier part may already be saved.
+            retries = () if _OWN_COMMIT.search(config['sql']) else SERIALIZABLE_RETRY_DELAYS
             started = perf_counter()
-            with dynamic_slot(), query_result(config, config['sql'], read_only=False) as (result, _):
-                values['row_count'] = result['row_count']
+            for attempt in range(len(retries) + 1):
+                try:
+                    with dynamic_slot(), query_result(config, config['sql'], read_only=False) as (result, _):
+                        values['row_count'] = result['row_count']
+                    break
+                except HTTPException as error:
+                    if attempt >= len(retries) or not _serializable_conflict(error):
+                        raise
+                    if renew:
+                        renew(retries[attempt])
+                    cancellation = query_cancel.get()
+                    if cancellation.wait(retries[attempt]) if cancellation else sleep(retries[attempt]):
+                        raise HTTPException(499, '查询已取消')
             values['duration_seconds'] = perf_counter() - started
         else:
             preview, values['duration_seconds'] = execute(config)
@@ -234,13 +378,30 @@ def _execute_task(config, values):
         values['last_error'] = (json.dumps(detail, ensure_ascii=False) if isinstance(detail, dict) else str(detail))[:2000]
 
 
-def predecessors_done(depends_on, last_run_at, tasks):
-    # Each predecessor must have finished without error after the dependent's last run (and not be running again).
-    # Deleted predecessors no longer block.
+def report_state(document, session):
+    # A report refresh is busy while any of its datasets refreshes, failed if any failed, and last finished when its
+    # oldest dataset refresh ran (a never-refreshed dataset means it has not run yet).
+    ids = report_dataset_ids(document)
+    sources = list(session.scalars(select(DynamicSource).where(DynamicSource.dataset_id.in_(ids)))) if ids else []
+    runs = [source.last_run_at for source in sources]
+    return (any(source.lease_token for source in sources), any(source.last_error for source in sources),
+            None if not runs or None in runs else min(runs))
+
+
+def node_states(session):
+    """(busy, failed, last finished) of every link-graph node: scheduled tasks and report refresh schedules."""
+    tasks, reports, _ = link_graph(session)
+    states = {key: (item.lease_token is not None, bool(item.last_error), item.last_run_at) for key, item in tasks.items()}
+    states.update({key: report_state(item.document, session) for key, item in reports.items()})
+    return states
+
+
+def predecessors_done(depends_on, last_run_at, states):
+    # Each upstream node must have finished without error after the dependent's last run (and not be running again).
+    # Deleted upstream nodes no longer block.
     for value in depends_on or []:
-        before = tasks.get(value)
-        if before and (before.lease_token or before.last_error or not before.last_run_at
-                       or (last_run_at and before.last_run_at <= last_run_at)):
+        before = states.get(value)
+        if before and (before[0] or before[1] or not before[2] or (last_run_at and before[2] <= last_run_at)):
             return False
     return True
 
@@ -248,20 +409,16 @@ def predecessors_done(depends_on, last_run_at, tasks):
 def due_ids(now):
     with SessionLocal() as session:
         tasks = {item.id: item for item in session.scalars(select(ScheduledQuery))}
+        states = node_states(session)
         due = session.scalars(select(ScheduledQuery.id).where(
-            ScheduledQuery.next_run_at <= now,
+            ScheduledQuery.report_id.is_(None), ScheduledQuery.next_run_at <= now,
             or_(ScheduledQuery.lease_until.is_(None), ScheduledQuery.lease_until <= now),
         ).order_by(ScheduledQuery.next_run_at))
-        return [value for value in due if predecessors_done(tasks[value].depends_on, tasks[value].last_run_at, tasks)]
+        return [value for value in due if predecessors_done(tasks[value].depends_on, tasks[value].last_run_at, states)]
 
 
 def report_predecessors_done(document, session):
-    # The report's last refresh is its oldest dataset refresh; a never-refreshed dataset means it has not run yet.
-    ids = report_dataset_ids(document)
-    runs = [source.last_run_at for source in session.scalars(select(DynamicSource).where(DynamicSource.dataset_id.in_(ids)))] if ids else []
-    last = None if not runs or None in runs else min(runs)
-    tasks = {item.id: item for item in session.scalars(select(ScheduledQuery))}
-    return predecessors_done(document.get('refreshSchedule', {}).get('depends_on'), last, tasks)
+    return predecessors_done(document.get('refreshSchedule', {}).get('depends_on'), report_state(document, session)[2], node_states(session))
 
 # Report refresh schedules ("每日定时查询" in a report) are listed on the scheduled-tasks page with the owning report.
 def report_dataset_ids(document):
@@ -270,7 +427,8 @@ def report_dataset_ids(document):
     return list(dict.fromkeys(ids))
 
 
-def report_row(report: Dashboard, session):
+def report_row(report: Dashboard, session, graph=None):
+    graph = graph if graph is not None else link_graph(session)[2]
     plan = report.document.get('refreshSchedule')
     ids = report_dataset_ids(report.document)
     sources = list(session.scalars(select(DynamicSource).where(DynamicSource.dataset_id.in_(ids)))) if ids else []
@@ -281,43 +439,19 @@ def report_row(report: Dashboard, session):
     # A dataset's last_run_at is when its refresh started; the report's last run finished when the latest refresh did.
     finished = max((source.last_run_at + timedelta(seconds=source.duration_seconds or 0) for source in runs), default=None)
     started = active_runs.get('report:' + report.id)
+    flow_busy = session.scalar(select(ScheduledQuery.id).where(ScheduledQuery.report_id == report.id, ScheduledQuery.lease_token.is_not(None)).limit(1)) is not None
     return {'id': report.id, 'local_id': resource_identity('report', report.id, session).number, 'name': report.name, 'schedule': plan,
-            'depends_on': plan.get('depends_on') or [], 'dataset_count': len(sources), 'last_run_at': utc_iso(finished),
+            'depends_on': [value for value in plan.get('depends_on') or [] if value in graph], 'downstream': downstream_map(graph).get(report.id, []), 'dataset_count': len(sources), 'last_run_at': utc_iso(finished),
             'duration_seconds': sum(source.duration_seconds or 0 for source in runs) if runs else None,
-            'last_error': errors[0] if errors else None, 'running': started is not None or any(source.lease_token is not None for source in sources),
+            'last_error': errors[0] if errors else None, 'running': started is not None or flow_busy or any(source.lease_token is not None for source in sources),
             'started_at': utc_iso(started)}
 
 
 @router.get('/reports')
 def list_report_schedules():
     with SessionLocal.begin() as session:
-        return [row for row in (report_row(report, session) for report in session.scalars(select(Dashboard).order_by(Dashboard.name))) if row]
-
-
-@router.post('/reports/{report_id}/run')
-def run_report_schedule(report_id: str):
-    from ..dynamic import refresh
-    with SessionLocal() as session:
-        report = session.get(Dashboard, report_id)
-        if not report:
-            raise HTTPException(404, '报表不存在')
-        ids = [source.dataset_id for source in session.scalars(select(DynamicSource).where(DynamicSource.dataset_id.in_(report_dataset_ids(report.document))))]
-    if 'report:' + report_id in active_runs:
-        raise HTTPException(409, '定时任务正在执行，请稍后再试')
-    active_runs['report:' + report_id] = utc_now()
-
-    def work():
-        try:
-            for dataset_id in ids:
-                try:
-                    refresh(dataset_id, force=True)
-                except Exception:
-                    pass  # the failure is recorded on the dataset and shown in the row status
-        finally:
-            active_runs.pop('report:' + report_id, None)
-    Thread(target=work, daemon=True, name=f'report-refresh-{report_id}').start()
-    with SessionLocal.begin() as session:
-        return report_row(session.get(Dashboard, report_id), session)
+        graph = link_graph(session)[2]
+        return [row for row in (report_row(report, session, graph) for report in session.scalars(select(Dashboard).order_by(Dashboard.name))) if row]
 
 
 class ReportScheduleToggle(BaseModel):
@@ -338,8 +472,34 @@ def toggle_report_schedule(report_id: str, body: ReportScheduleToggle):
         return report_row(report, session)
 
 
+class ReportScheduleUpdate(BaseModel):
+    enabled: bool
+    time: str
+    timezone: str
+    serial: list[str] = Field(default_factory=list, max_length=1000)
+
+
+@router.put('/reports/{report_id}/schedule')
+def update_report_schedule(report_id: str, body: ReportScheduleUpdate):
+    """The 定时任务 window opened from the scheduled-tasks list: the report's refresh time, zone, switch and run order."""
+    from ..dynamic import Schedule
+    schedule = Schedule.model_validate({'enabled': body.enabled, 'time': body.time, 'timezone': body.timezone}).model_dump()
+    with ExitStack() as files, SessionLocal.begin() as session:
+        report = session.get(Dashboard, report_id)
+        if not report:
+            raise HTTPException(404, '报表不存在')
+        files.enter_context(rollback_files([report_path(report_id, session), settings.report_root / f'{report_id}.json']))
+        current = report.document.get('refreshSchedule') if isinstance(report.document.get('refreshSchedule'), dict) else {}
+        report.document = {**report.document, 'refreshSchedule': {**current, **schedule, 'depends_on': current.get('depends_on') or [], 'serial': [value for value in body.serial if isinstance(value, str)]}}
+        report.version += 1
+        session.flush()
+        write_report(report_id, session)
+        return report_row(report, session)
+
+
 class ReportDependencies(BaseModel):
     depends_on: list[str] = Field(default_factory=list, max_length=100)
+    downstream: list[str] | None = Field(default=None, max_length=100)
 
 
 @router.put('/reports/{report_id}/depends')
@@ -348,12 +508,5 @@ def save_report_dependencies(report_id: str, body: ReportDependencies):
         report = session.get(Dashboard, report_id)
         if not report or not report.document.get('refreshSchedule'):
             raise HTTPException(404, '报表不存在')
-        ids = list(dict.fromkeys(body.depends_on))
-        if any(not session.get(ScheduledQuery, value) for value in ids):
-            raise HTTPException(422, '前置任务不存在')
-        files.enter_context(rollback_files([report_path(report_id, session), settings.report_root / f'{report_id}.json']))
-        report.document = {**report.document, 'refreshSchedule': {**report.document['refreshSchedule'], 'depends_on': ids}}
-        report.version += 1
-        session.flush()
-        write_report(report_id, session)
+        apply_links(session, files, report_id, body.depends_on, body.downstream)
         return report_row(report, session)

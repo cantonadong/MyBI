@@ -1,5 +1,6 @@
 import { t } from "./i18n";
 import { ChartConfig } from './charts/registry';
+import { PropertyDrill } from './PropertyDrill';
 
 export function FieldBindings({ config: c, fields, onChange }: { config: ChartConfig; fields: { name: string; type: string; display_name?: string }[]; onChange: (next: Partial<ChartConfig>) => void }) {
   const dimensions = fields.filter(field => ['string', 'date'].includes(field.type));
@@ -89,10 +90,10 @@ export function FieldBindings({ config: c, fields, onChange }: { config: ChartCo
         <label className="mixed-metric-axis">{t('刻度')}<select aria-label={t('指标 {0} 刻度', index + 1)} value={mixedSeries[index].axis} onChange={event => updateAxis(index, event.target.value as 'left' | 'right')}><option value="left">{c.horizontal ? t('下轴') : t('左轴')}</option><option value="right">{c.horizontal ? t('上轴') : t('右轴')}</option></select></label>
       </div>)}
       {!mixedSeries.some(series => series.type === type) && <p className="mixed-metric-empty">{t('尚未添加指标')}</p>}
-      <details className="mixed-group-settings"><summary>{type === 'bar' ? t('柱状设置') : t('折线设置')}</summary>
+      <PropertyDrill label={type === 'bar' ? t('柱状设置') : t('折线设置')} value={type === 'bar' ? (c.stacked ? t('堆叠') : undefined) : (c.smooth ? t('平滑线') : undefined)}>
         {type === 'bar' ? <label><input type="checkbox" checked={!!c.stacked} onChange={event => onChange({ stacked: event.target.checked })} />{t('堆叠')}</label> : <label><input type="checkbox" checked={!!c.smooth} onChange={event => onChange({ smooth: event.target.checked })} />{t('平滑线')}</label>}
       {(['left', 'right'] as const).filter(side => mixedSeries.some(series => series.type === type && series.axis === side)).map(axisRange)}
-      </details>
+      </PropertyDrill>
     </section>) : multiple ? <div className="metric-bindings">
       <div className="binding-heading"><span>{axis}</span><button className="binding-button" aria-label={t("添加指标")} title={t("添加指标")} disabled={!nextMetric || measures.length >= 32} onClick={() => { if (nextMetric) update([...measures, nextMetric.name]); }}>＋</button></div>
       {(measures.length ? measures : ['']).map((value, index) => <div className={c.type === 'line' ? 'mixed-metric-item' : undefined} key={index}><div className="metric-binding-row">

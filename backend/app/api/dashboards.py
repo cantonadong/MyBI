@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from getpass import getuser
 from contextlib import ExitStack
 from ..db import SessionLocal
-from ..models import Dashboard, PublishedDashboard, ChartComment, UserProfile, DynamicSource, new_id
+from ..models import Dashboard, PublishedDashboard, ChartComment, UserProfile, DynamicSource, new_id, remember_deleted
 from .datasets import get_pair, dataset_payload
 from ..storage import write_report, rollback_files, resource_metadata, report_path
 from ..folder_sync import synchronize_folders
@@ -36,9 +36,12 @@ class SaveDashboard(BaseModel):
         if 'refreshSchedule' in document:
             from ..dynamic import Schedule
             # depends_on: predecessor scheduled-task ids, maintained on the scheduled-tasks page.
-            depends = document['refreshSchedule'].get('depends_on') if isinstance(document['refreshSchedule'], dict) else None
+            # serial: datasets / upstream tasks whose upstream tasks run one after another (定时任务 dialog in the editor).
+            plan = document['refreshSchedule'] if isinstance(document['refreshSchedule'], dict) else {}
+            depends, serial = plan.get('depends_on'), plan.get('serial')
             document['refreshSchedule'] = {**Schedule.model_validate(document['refreshSchedule']).model_dump(),
-                                           'depends_on': [value for value in depends if isinstance(value, str)][:100] if isinstance(depends, list) else []}
+                                           'depends_on': [value for value in depends if isinstance(value, str)][:100] if isinstance(depends, list) else [],
+                                           'serial': [value for value in serial if isinstance(value, str)][:1000] if isinstance(serial, list) else []}
         return document
 
 
@@ -110,6 +113,21 @@ def publish_dashboard(dashboard_id: str, body: PublishDashboard):
         published.theme = body.theme
         write_report(dashboard_id, session)
     return {'id': dashboard_id}
+
+
+@router.delete('/{dashboard_id}/publish', status_code=204)
+def unpublish_dashboard(dashboard_id: str):
+    # Takes the report off its view link and Portals; the saved report stays and can be published again.
+    with ExitStack() as files, SessionLocal.begin() as session:
+        if not session.get(Dashboard, dashboard_id):
+            raise HTTPException(404, 'Dashboard not found')
+        published = session.get(PublishedDashboard, dashboard_id)
+        if not published:
+            return
+        files.enter_context(rollback_files([report_path(dashboard_id, session), settings.report_root / f'{dashboard_id}.json']))
+        session.delete(published)
+        session.flush()
+        write_report(dashboard_id, session)
 
 
 @router.get('/{dashboard_id}/published')
@@ -253,6 +271,9 @@ def delete_dashboard(dashboard_id: str):
         if published:
             session.delete(published)
         session.execute(delete(ChartComment).where(ChartComment.dashboard_id == dashboard_id))
+        from ..models import ScheduledQuery
+        session.execute(delete(ScheduledQuery).where(ScheduledQuery.report_id == dashboard_id, ScheduledQuery.lease_token.is_(None)))  # its refresh's upstream tasks
+        remember_deleted(session, 'report', dashboard_id)
         session.flush()
         files.enter_context(rollback_files([report_path(dashboard_id, session), settings.report_root / f'{dashboard_id}.json']))
         write_report(dashboard_id, session)

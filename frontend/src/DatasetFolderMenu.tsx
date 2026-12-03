@@ -36,7 +36,8 @@ export function DatasetFolderMenu({ entries, folders, activeTabId, activeId, onS
       cancelAnimationFrame(frame.current);
     };
   }, []);
-  const searchable = entries.length + folders.length > 10;
+  // The open list shows up to 20 rows; with more entries a search field sits above the scrolling list.
+  const searchable = entries.length + folders.length > 20;
   const query = searchable && !draggedId ? search.trim().toLocaleLowerCase() : '';
   const matches = (value: string) => value.toLocaleLowerCase().includes(query);
   const folderOf = (id: string) => folders.find(folder => folder.datasetIds.includes(id))?.id;

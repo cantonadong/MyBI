@@ -15,15 +15,20 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
   const groupName = (group: unknown) => formatField(group, c.fieldFormats?.[c.legendField || '']);
   const named = names.map((name, i) => ({ name, value: values[i] }));
   const colors = chartColors(c);
+  // Legend value → theme colour by its place in legendDomain: the first value gets the first theme colour, and a value
+  // keeps one colour in every chart of the canvas.
+  const domainRanks = c.legendDomain?.length ? new Map(c.legendDomain.map((value, index) => [JSON.stringify(value), index])) : undefined;
+  const fixedColor = (value: unknown, offset = 0, width = 1) => { const rank = domainRanks?.get(JSON.stringify(value)); return rank === undefined ? undefined : colors[(rank * width + offset) % colors.length]; };
+  const slices = () => rows.map((row, i) => { const color = fixedColor(row[d]); return { name: names[i], value: values[i], ...(color ? { itemStyle: { color } } : {}) }; });
   const base: any = { animation: false, color: colors, tooltip: { renderMode: 'richText', valueFormatter: (value: number) => formatValue(Number(value), c.format) }, legend: { bottom: 0 } };
   const cart: any = { grid: { left: 65, right: 30, top: 25, bottom: 55 }, xAxis: { type: 'category', data: names }, yAxis: { type: 'value', axisLabel: { formatter: (value: number) => formatValue(value, c.format) } } };
   const label = { show: c.labels };
   if (c.type === 'candlestick') return { ...base, ...cart, yAxis: { ...cart.yAxis, scale: true }, series: [{ type: 'candlestick', name: c.title, data: rows.map(row => (c.measures || []).map(field => row[field] == null ? null : Number(row[field]))), itemStyle: { color: colors[0], color0: colors[1], borderColor: colors[0], borderColor0: colors[1] } }] };
-  if (c.type === 'pie') return { ...base, series: [{ type: 'pie', radius: c.donut ? ['40%', '70%'] : '70%', data: named, label }] };
+  if (c.type === 'pie') return { ...base, series: [{ type: 'pie', radius: c.donut ? ['40%', '70%'] : '70%', data: slices(), label }] };
   if (c.type === 'gauge') return { ...base, series: [{ type: 'gauge', max: Math.max(100, ...values), data: [{ value: values[0] || 0, name: fieldLabel(c, m) }] }] };
-  if (c.type === 'funnel') return { ...base, series: [{ type: 'funnel', sort: 'none', data: named, label }] };
+  if (c.type === 'funnel') return { ...base, series: [{ type: 'funnel', sort: 'none', data: slices(), label }] };
   if (c.type === 'radar') return { ...base, radar: { indicator: names.map(name => ({ name, max: Math.max(1, ...values) * 1.2 })) }, series: [{ type: 'radar', label, data: [{ name: fieldLabel(c, m), value: values }] }] };
-  if (c.type === 'scatter') { const groups = c.legendField ? [...new Set(rows.map(row => row[c.legendField!]))] : [undefined]; return { ...base, xAxis: { type: 'value', name: fieldLabel(c, d) }, yAxis: { type: 'value', name: fieldLabel(c, m) }, series: groups.map(group => ({ name: c.legendField ? JSON.stringify(group) : m, _displayName: c.legendField ? groupName(group) : fieldLabel(c, m), type: 'scatter', label, data: rows.filter(row => !c.legendField || row[c.legendField] === group).map(r => [Number(r[d]), Number(r[m]), Number(r[m2] || 10)]), symbolSize: (v: number[]) => m2 ? Math.max(5, Math.min(60, Math.sqrt(Math.abs(v[2])))) : 12 })) }; }
+  if (c.type === 'scatter') { const groups = c.legendField ? [...new Set(rows.map(row => row[c.legendField!]))] : [undefined]; return { ...base, xAxis: { type: 'value', name: fieldLabel(c, d) }, yAxis: { type: 'value', name: fieldLabel(c, m) }, series: groups.map(group => ({ name: c.legendField ? JSON.stringify(group) : m, _displayName: c.legendField ? groupName(group) : fieldLabel(c, m), ...(c.legendField && fixedColor(group) ? { itemStyle: { color: fixedColor(group) } } : {}), type: 'scatter', label, data: rows.filter(row => !c.legendField || row[c.legendField] === group).map(r => [Number(r[d]), Number(r[m]), Number(r[m2] || 10)]), symbolSize: (v: number[]) => m2 ? Math.max(5, Math.min(60, Math.sqrt(Math.abs(v[2])))) : 12 })) }; }
   if (c.type === 'heatmap') { const xs = [...new Set(names)], ys = [...new Set(rows.map(r => categoryName(r[d2])))]; return { ...base, grid: cart.grid, xAxis: { type: 'category', data: xs }, yAxis: { type: 'category', data: ys }, visualMap: { min: Math.min(...values), max: Math.max(...values), bottom: 0 }, series: [{ type: 'heatmap', data: rows.map(r => [xs.indexOf(categoryName(r[d])), ys.indexOf(categoryName(r[d2])), Number(r[m])]), label }] }; }
   if (c.type === 'sankey') {
     if (!d2) throw new Error(t("桑基图需要第二维度作为目标节点"));
@@ -63,7 +68,7 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
     if (c.legendOrder) {
       const ranks = new Map(c.legendOrder.map((value, index) => [JSON.stringify(value), index]));
       groups.sort((a, b) => (ranks.get(JSON.stringify(a)) ?? ranks.size) - (ranks.get(JSON.stringify(b)) ?? ranks.size));
-    }
+    } else if (domainRanks) groups.sort((a, b) => (domainRanks.get(JSON.stringify(a)) ?? domainRanks.size) - (domainRanks.get(JSON.stringify(b)) ?? domainRanks.size));
     const indexed = new Map(rows.map(row => [JSON.stringify([row[d], row[field]]), row]));
     const exclusiveGroups = indexed.size === categories.length;
     const templates = [...series];
@@ -71,7 +76,16 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
     // Several stacked metrics split by a legend field: each legend value gets its own stack (one bar per group made of
     // the metrics) instead of piling every group onto one bar. A single metric still stacks the groups together.
     const stackPerGroup = metrics.length > 1 && !exclusiveGroups;
-    groups.forEach(group => templates.forEach((template, index) => series.push({ ...template, name: JSON.stringify([group, template.name]), ...(exclusiveGroups && template.type === 'bar' && !template.stack ? { stack: JSON.stringify(['legend', template.name]) } : stackPerGroup && template.stack ? { stack: JSON.stringify([template.stack, group]), name: template.name, _legendName: template._displayName, _keepColor: true, itemStyle: { ...template.itemStyle, color: colors[index % colors.length] } } : {}), _displayName: groupName(group) + (metrics.length > 1 ? ' · ' + template._displayName : ''), data: categories.map(category => indexed.get(JSON.stringify([category, group]))?.[template._field] ?? null) })));
+    groups.forEach(group => templates.forEach((template, index) => series.push({ ...template, name: JSON.stringify([group, template.name]), ...(exclusiveGroups && template.type === 'bar' && !template.stack ? { stack: JSON.stringify(['legend', template.name]) } : stackPerGroup && template.stack ? { stack: JSON.stringify([template.stack, group]), name: template.name, _legendName: template._displayName, _keepColor: true, itemStyle: { ...template.itemStyle, color: colors[index % colors.length] } } : {}), _displayName: groupName(group) + (metrics.length > 1 ? ' · ' + template._displayName : ''), _group: group, _metricIndex: index, data: categories.map(category => indexed.get(JSON.stringify([category, group]))?.[template._field] ?? null) })));
+    // One colour per legend value (× metric) on the canvas, taken from the theme palette in legendDomain order.
+    if (domainRanks) series.forEach(item => {
+      if (item._keepColor) return;
+      const color = fixedColor(item._group, item._metricIndex, templates.length);
+      if (!color) return;
+      item.itemStyle = { ...item.itemStyle, color };
+      if (item.type === 'line') item.lineStyle = { ...item.lineStyle, color };
+      item._keepColor = true;
+    });
     cart.xAxis = { ...cart.xAxis, data: categories.map(value => String(value ?? 'NULL')) };
   }
   if (c.type === 'mixed') {
@@ -86,7 +100,7 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
   return { ...base, ...cart, ...(c.horizontal ? { xAxis: cart.yAxis, yAxis: { ...cart.xAxis, inverse: true } } : {}), series };
 }
 
-export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map', size: { width: number; height: number; measureText?: (text: string) => number } = { width: 600, height: 300 }): any {
+export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map', size: { width: number; height: number; measureText?: (text: string) => number; legendReset?: boolean } ={ width: 600, height: 300 }): any {
   const showLabels = c.labels ?? true;
   const locale = c.locale || getChartLocale();
   const formatField = (value: unknown, format?: FieldFormat) => fieldValue(value, format, locale);
@@ -262,12 +276,28 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
       },
     };
   }
+  // Weekends are drawn like a date-range annotation (shaded band + dashed edges), without a label pill.
+  let weekendSeries: any;
   if (c.highlightWeekends && option.xAxis?.type === 'category') {
-    option.xAxis.splitArea = { show: true, interval: 0, areaStyle: { color: option.xAxis.data.map((value: unknown) => {
-      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:$|T)/.test(value)) return 'transparent';
+    const weekend = (option.xAxis.data as unknown[]).map(value => {
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:$|T)/.test(value)) return false;
       const day = new Date(value.slice(0, 10) + 'T00:00:00Z').getUTCDay();
-      return day === 6 || day === 0 ? 'rgba(34, 197, 94, 0.06)' : 'transparent';
-    }) } };
+      return day === 6 || day === 0;
+    });
+    const weekendSpans: [number, number][] = [];
+    weekend.forEach((on, index) => { if (!on) return; const last = weekendSpans[weekendSpans.length - 1]; if (last && last[1] === index - 1) last[1] = index; else weekendSpans.push([index, index]); });
+    if (weekendSpans.length) weekendSeries = {
+      type: 'custom', silent: true, clip: false, z: 0, tooltip: { show: false },
+      data: weekendSpans, encode: { x: [0, 1], y: [], tooltip: [] },
+      renderItem: (params: any, api: any) => {
+        const [from, to] = weekendSpans[params.dataIndex], grid = params.coordSys;
+        const first = api.coord([0, 0])[0], step = weekend.length > 1 ? api.coord([1, 0])[0] - first : grid.width;
+        const coordinate = (position: number) => Math.max(grid.x, Math.min(grid.x + grid.width, first + position * step));
+        const left = coordinate(Math.min(from, to) - .5), right = coordinate(Math.max(from, to) + .5);
+        const color = '#22c55e', edge = (x: number) => ({ type: 'line', shape: { x1: x, x2: x, y1: grid.y, y2: grid.y + grid.height }, style: { stroke: color, lineWidth: 1, lineDash: [4, 3], opacity: .7 } });
+        return { type: 'group', children: [{ type: 'rect', shape: { x: left, y: grid.y, width: right - left, height: grid.height }, style: { fill: color, opacity: .09 } }, edge(left), edge(right)] };
+      },
+    };
   }
   const labelStyle = { color: '#202738', fontWeight: 'normal', textBorderColor: '#fff', textBorderWidth: 3 };
   const labelPosition = c.labelPosition === 'center' ? 'inside' : c.labelPosition && c.labelPosition !== 'auto' ? c.labelPosition : undefined;
@@ -298,7 +328,7 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
     const labelIndices = c.labelLimit ? new Set(series.data.map((value: unknown, index: number) => value == null ? -1 : index).filter((index: number) => index >= 0).slice(0, c.labelLimit)) : undefined;
     const field = series._field || primary;
     delete series._field;
-    delete series._displayName; delete series._legendName; delete series._keepColor;
+    delete series._displayName; delete series._legendName; delete series._keepColor; delete series._group; delete series._metricIndex;
     const valueText = (value: any, label = false): string => {
       const metric = label ? labelValue : metricValue;
       if (c.type === 'histogram') return label ? labelValue(value, field) : formatField(value, { kind: 'integer', format: 'number', decimals: 0 });
@@ -375,6 +405,7 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
     }
   }
   if (groupLabelSeries) option.series.push(groupLabelSeries);
+  if (weekendSeries) option.series.push(weekendSeries);
   // Category labels fit the space available automatically: longer ones end in "…" and show the full text on hover
   // (ChartView). Vertical charts give each label its category slot (at least 60px, so short dates are never cut and
   // dense axes still thin out by interval); horizontal charts give the left labels up to 30% of the width (≤ 160px)
@@ -502,6 +533,28 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
           },
         });
       }
+    }
+  }
+  // Bottom legend layout. ECharts packs items left to right (25px icon + 5px + text, 10px gaps). A legend that fits
+  // in one row keeps the ECharts default (and the default plot bottom). One that wraps gets an explicit content width
+  // with a 12px margin on both sides, leaving room for the "Reset" selector that ChartView appends while some series
+  // are hidden; otherwise the centred box overflows the left edge. Each extra row moves the plot bottom up by one
+  // legend row. Recomputed on every render, so removing the legend or widening the card restores the default bottom.
+  if (option.legend?.show && option.legend.orient !== 'vertical' && option.grid) {
+    const measure = (text: string) => size.measureText ? size.measureText(text) : Array.from(text).length * 7;
+    const names: string[] = [...new Set<string>(option.legend.data || legendObjects.map((item: any) => item.name).filter((name: unknown) => name != null))];
+    const itemWidths = names.map(name => 30 + measure(String(option.legend.formatter(String(name)) ?? '')));
+    const selector = size.legendReset ? measure(translate(locale, '重置')) + 20 + 10 : 0;
+    const oneRow = itemWidths.reduce((sum, width) => sum + width, 0) + 10 * Math.max(0, itemWidths.length - 1);
+    if (oneRow + selector > size.width - 10) {
+      const content = Math.max(60, size.width - 34 - selector);
+      let rowsUsed = 1, x = 0;
+      itemWidths.forEach(width => {
+        if (x > 0 && x + width > content) { rowsUsed++; x = 0; }
+        x += width + 10;
+      });
+      option.legend.width = content;
+      if (rowsUsed > 1) option.grid.bottom = (Number(option.grid.bottom) || 55) + (rowsUsed - 1) * 24;
     }
   }
   return option;

@@ -1,7 +1,7 @@
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from contextlib import contextmanager
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Event
 import hashlib
 import json
 import logging
@@ -330,6 +330,9 @@ def configured_preview(preview, config: dict):
     fields = config.get('field_settings')
     if not fields:
         return preview
+    missing = [name for name in dict.fromkeys(fields['field_order']) if name not in preview.headers]
+    if missing:
+        raise HTTPException(422, {'code': 'source_fields_changed', 'message': ', '.join(missing)})
     return convert_preview(preview, fields['overrides'], fields['renames'], fields['field_order'], fields['confirm_conversion'], fields['formats'], config.get('annotation_fields'))
 
 
@@ -366,9 +369,31 @@ def release(dataset_id: str, token: str, **values):
         session.execute(update(DynamicSource).where(DynamicSource.dataset_id == dataset_id, DynamicSource.lease_token == token).values(lease_token=None, lease_until=None, **values))
 
 
+# Cancellation of running refreshes (this single process runs them): dataset id -> the refresh's cancel event.
+refresh_cancels: dict[str, Event] = {}
+
+
+def cancel_refreshes(dataset_ids) -> bool:
+    stopped = False
+    for dataset_id in dataset_ids:
+        if event := refresh_cancels.get(dataset_id):
+            event.set()
+            stopped = True
+    return stopped
+
+
 def refresh(dataset_id: str, force=False, due_only=False, scheduled_after=None):
-    with dynamic_slot():
-        return refresh_locked(dataset_id, force, due_only, scheduled_after)
+    from .query_core import query_cancel
+    cancellation = query_cancel.get() or Event()
+    context = query_cancel.set(cancellation)
+    refresh_cancels[dataset_id] = cancellation
+    try:
+        with dynamic_slot():
+            return refresh_locked(dataset_id, force, due_only, scheduled_after)
+    finally:
+        if refresh_cancels.get(dataset_id) is cancellation:
+            refresh_cancels.pop(dataset_id, None)
+        query_cancel.reset(context)
 
 
 def refresh_locked(dataset_id: str, force=False, due_only=False, scheduled_after=None):

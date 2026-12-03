@@ -28,14 +28,15 @@ export function ChartView({ config, rows, page = 0, pageSize = 10, onPageChange,
       chart.resize();
       const { config, rows } = latest.current;
       if (config.type === 'map' && config.mapGeoJSON) echarts.registerMap(mapName, config.mapGeoJSON as any);
-      const option = optionFor(config, rows, mapName, { width: chart.getWidth(), height: chart.getHeight(), measureText: context ? text => context.measureText(text).width : undefined });
+      // The "Reset" selector exists only while some series are hidden, so it never takes legend space otherwise.
+      const partial = !!selected && Object.values(selected).some(value => !value);
+      const option = optionFor(config, rows, mapName, { width: chart.getWidth(), height: chart.getHeight(), measureText: context ? text => context.measureText(text).width : undefined, legendReset: partial });
       if (!latest.current.animate) (option as { animation?: boolean }).animation = false;
       axisFullLabel = option._axisFullLabel; delete option._axisFullLabel;
       if (selected) option.legend.selected = selected;
-      const partial = selected && Object.values(selected).some(value => !value);
       if (option.legend.orient === 'vertical') option.legend.scrollDataIndex = legendScrollIndex;
       else option.legend.left = 'center';
-      option.legend.selector = [{ type: 'all', title: t('重置') }];
+      option.legend.selector = partial ? [{ type: 'all', title: t('重置') }] : false;
       option.legend.selectorPosition = 'end';
       const style = getComputedStyle(document.documentElement);
       const legendFont = { fontFamily: style.fontFamily, fontSize: 12, color: style.getPropertyValue('--ui-text').trim() };

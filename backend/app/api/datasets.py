@@ -465,12 +465,42 @@ def publish(name: str, preview, import_method: str = 'paste', filename: str | No
             files.enter_context(rollback_files([dataset_manifest_path(identity, session)]))
             if on_publish:
                 on_publish(session, dataset, snapshot, files)
+            stale = prune_snapshots(session, dataset.id, snapshot.id)
             write_dataset(identity, session)
             result = dataset_payload(dataset, snapshot)
     except Exception:
         candidate.unlink(missing_ok=True); published.unlink(missing_ok=True)
         raise
+    for path in stale:
+        path.unlink(missing_ok=True)
     return result
+
+
+SNAPSHOT_DAYS = 10
+
+
+def prune_snapshots(session, dataset_id: str, current_id: str) -> list[Path]:
+    """Keep the newest snapshot of each day for the latest SNAPSHOT_DAYS days; return the files of the removed ones.
+    The current snapshot and snapshots pinned by saved or published reports are always kept."""
+    def day(item):
+        created = item.created_at if item.created_at.tzinfo else item.created_at.replace(tzinfo=timezone.utc)
+        return created.astimezone().date()
+    items = sorted(session.scalars(select(DatasetSnapshot).where(DatasetSnapshot.dataset_id == dataset_id)), key=lambda item: (item.created_at.replace(tzinfo=None), item.id), reverse=True)
+    kept, days = set(), []
+    for item in items:
+        if day(item) not in days:
+            days.append(day(item))
+            if len(days) <= SNAPSHOT_DAYS:
+                kept.add(item.id)
+    stale = [item for item in items if item.id not in kept and item.id != current_id]
+    if stale:
+        pinned = ' '.join(json.dumps(document) for model in (Dashboard, PublishedDashboard) for document in session.scalars(select(model.document)))
+        stale = [item for item in stale if item.id not in pinned]
+    paths = [Path(snapshot_path(item)) for item in stale]
+    for item in stale:
+        session.delete(item)
+    session.flush()
+    return paths
 
 
 @router.post("/imports/paste", status_code=201)
@@ -573,6 +603,8 @@ def delete_dataset(dataset_id: str, confirm_references: bool = False):
         session.execute(delete(DynamicSource).where(DynamicSource.dataset_id == dataset_id))
         session.execute(delete(DatasetSnapshot).where(DatasetSnapshot.dataset_id == dataset_id))
         session.delete(item)
+        from ..models import remember_deleted
+        remember_deleted(session, 'dataset', dataset_id)
     root = dataset_dir(dataset_id)
     if root.exists():
         shutil.rmtree(root)

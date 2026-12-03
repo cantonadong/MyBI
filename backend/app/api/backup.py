@@ -122,11 +122,151 @@ async def import_all(file: UploadFile = File(...)):
 
 # Rows that exist on both sides are replaced by the backup's row when its version is higher (cloud sync).
 VERSIONED_TABLES = ('datasets', 'dashboards')
+# Column naming the owning resource, per table: cloud sync skips rows of resources deleted on this machine.
+DELETED_KEYS = {'dashboards': 'id', 'published_dashboards': 'id', 'report_permissions': 'report_id', 'chart_comments': 'dashboard_id',
+                'datasets': 'id', 'dataset_snapshots': 'dataset_id', 'dynamic_sources': 'dataset_id', 'scheduled_queries': 'id', 'portals': 'id'}
 
 
-def merge_backup(zip_path: str, replace_settings: bool = True, newer_versions: bool = False) -> dict:
-    """Merges a full backup into this machine. Import replaces settings; cloud sync keeps local settings and takes
-    newer versions of existing datasets / reports."""
+# Cloud sync replaces this machine's content with another machine's newer upload: every content table, in reference
+# order (cleared in reverse). Machine-local things stay: passwords, the local account, profile, settings files, and
+# the state of runs in progress here.
+REPLACE_TABLES = ('resource_identities', *MERGE_TABLES)
+RUN_STATE = {'scheduled_queries': ('lease_until', 'lease_token', 'run_pid', 'run_started_at'), 'dynamic_sources': ('lease_until', 'lease_token')}
+
+
+def replace_backup(zip_path: str) -> dict:
+    from ..dynamic import cipher
+    from ..storage import dataset_dir, write_dataset, write_report
+    handle, db_copy = tempfile.mkstemp(suffix='.db'); os.close(handle)
+    copied: list[Path] = []
+    archive = None
+    try:
+        try:
+            archive = zipfile.ZipFile(zip_path)
+            manifest = json.loads(archive.read('manifest.json'))
+            if manifest.get('format') != FORMAT:
+                raise ValueError
+            with archive.open('database/mybi.db') as source, open(db_copy, 'wb') as target:
+                shutil.copyfileobj(source, target)
+        except (zipfile.BadZipFile, KeyError, ValueError):
+            raise HTTPException(422, '不是有效的 MyBI 全部导出文件') from None
+        names = set(archive.namelist())
+        db = sqlite3.connect(database_path())
+        try:
+            db.execute('attach database ? as backup', (db_copy,))
+            backup_tables = {row[0] for row in db.execute("select name from backup.sqlite_master where type='table'")}
+            local_tables = {row[0] for row in db.execute("select name from main.sqlite_master where type='table'")}
+            tables = [table for table in REPLACE_TABLES if table in backup_tables and table in local_tables]
+            # The other machine's own account is this machine's account (and a same-named user is too).
+            remap: dict[str, str] = {}
+            me = db.execute('select id, username from main.directory_users where is_current').fetchone()
+            if me and 'directory_users' in backup_tables:
+                for (other,) in db.execute('select id from backup.directory_users where is_current or username = ?', (me[1],)):
+                    if other != me[0]:
+                        remap[other] = me[0]
+            def rewrite(value):
+                if isinstance(value, str):
+                    for old, new in remap.items():
+                        value = value.replace(old, new)
+                return value
+            old_files = {(kind, resource_id): fingerprint for kind, resource_id, fingerprint in db.execute("select kind, resource_id, fingerprint from main.resource_identities where kind in ('dataset', 'report')")}
+            old_datasets = {row[0] for row in db.execute('select id from main.datasets')}
+            old_reports = {row[0] for row in db.execute('select id from main.dashboards')}
+            plan: list[tuple[str, list[str], list[tuple]]] = []
+            counts: dict[str, int] = {}
+            for table in tables:
+                shared = [name for name in columns(db, 'main', table) if name in columns(db, 'backup', table)]
+                key = PRIMARY_KEYS.get(table, 'local_id' if table == 'resource_identities' else 'id')
+                local = {row[0]: dict(zip(shared, row[1:])) for row in db.execute(f'select {key}, {", ".join(shared)} from main.{table}')}
+                rows, kept, pairs = [], set(), set()
+                for row in db.execute(f'select {", ".join(shared)} from backup.{table}').fetchall():
+                    item = dict(zip(shared, row))
+                    if table == 'directory_users' and me and (item[key] in remap or item[key] == me[0]):
+                        continue  # stands for this machine's account, which stays
+                    item = {name: rewrite(value) for name, value in item.items()}
+                    if table == 'resource_identities':
+                        if (item['kind'], item['resource_id']) in pairs:
+                            continue  # two accounts merged into this machine's account
+                        pairs.add((item['kind'], item['resource_id']))
+                    mine = local.get(item[key])
+                    if table in PASSWORD_TABLES and isinstance(item.get('config'), str):
+                        config = json.loads(item['config'])
+                        if 'password' not in config:  # passwords are never exported: keep the one saved here
+                            saved = json.loads(mine['config']).get('password') if mine and isinstance(mine.get('config'), str) else None
+                            if saved:
+                                config['password'] = saved
+                            elif table == 'saved_connections' or config.get('host'):
+                                config['password'] = cipher().encrypt(b'').decode()
+                        item['config'] = json.dumps(config, ensure_ascii=False)
+                    for name in RUN_STATE.get(table, ()):
+                        if name in item:
+                            item[name] = mine.get(name) if mine else None
+                    if table == 'dataset_snapshots':
+                        target = settings.dataset_root / str(item['dataset_id']) / 'snapshots' / f"{item['id']}.parquet"
+                        source = next((name for name in (f"datasets/{item['dataset_id']}/snapshots/{item['id']}.parquet", f"snapshots/{PureWindowsPath(str(item['storage_uri'])).name}") if name in names), None)
+                        if source is None and not target.is_file():
+                            continue
+                        if not target.is_file():
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            with archive.open(source) as data, open(target, 'wb') as output:
+                                shutil.copyfileobj(data, output)
+                            copied.append(target)
+                        item['storage_uri'] = str(target.resolve())
+                    kept.add(item[key])
+                    rows.append(tuple(item[name] for name in shared))
+                if table == 'directory_users' and me:
+                    kept.add(me[0])
+                # A run in progress here must not lose its row.
+                if table in RUN_STATE and any(value.get('lease_token') and identity not in kept for identity, value in local.items()):
+                    raise HTTPException(409, '本机有任务正在执行，完成后再同步')
+                plan.append((table, shared, rows))
+                if table != 'resource_identities':
+                    counts[LABELS.get(table, table)] = len(rows)
+            with db:
+                for table, _, _ in reversed(plan):
+                    db.execute(f'delete from main.{table}' + (' where not is_current' if table == 'directory_users' else ''))
+                for table, shared, rows in plan:
+                    db.executemany(f'insert into main.{table} ({", ".join(shared)}) values ({", ".join("?" for _ in shared)})', rows)
+                if 'deleted_resources' in backup_tables and 'deleted_resources' in local_tables:
+                    db.execute('insert or ignore into main.deleted_resources (id, kind, deleted_at) select id, kind, deleted_at from backup.deleted_resources')
+                removed = [(value, 'dataset') for value in old_datasets] + [(value, 'report') for value in old_reports]
+                present = {row[0] for row in db.execute('select id from main.datasets union select id from main.dashboards')}
+                db.executemany("insert or replace into main.deleted_resources (id, kind, deleted_at) values (?, ?, datetime('now'))", [item for item in removed if item[0] not in present])
+            datasets = [row[0] for row in db.execute('select id from main.datasets')]
+            reports = [row[0] for row in db.execute('select id from main.dashboards')]
+            fingerprints = {(kind, resource_id): fingerprint for kind, resource_id, fingerprint in db.execute("select kind, resource_id, fingerprint from main.resource_identities where kind in ('dataset', 'report')")}
+        finally:
+            db.close()
+    except BaseException:
+        for path in copied:
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        if archive:
+            archive.close()
+        Path(db_copy).unlink(missing_ok=True)
+    # Files follow the database: removed resources lose their files, renamed manifests lose the old name.
+    for dataset_id in old_datasets - set(datasets):
+        shutil.rmtree(dataset_dir(dataset_id), ignore_errors=True)
+    for (kind, resource_id), fingerprint in old_files.items():
+        if fingerprints.get((kind, resource_id)) != fingerprint:
+            folder = dataset_dir(resource_id) if kind == 'dataset' else settings.report_root
+            if kind == 'dataset' and resource_id not in datasets:
+                continue
+            (folder / f'{fingerprint}.json').unlink(missing_ok=True)
+    for report_id in old_reports - set(reports):
+        (settings.report_root / f'{report_id}.json').unlink(missing_ok=True)
+    for dataset_id in datasets:
+        write_dataset(dataset_id, touch=False)
+    for report_id in reports:
+        write_report(report_id)
+    return {'counts': counts}
+
+
+def merge_backup(zip_path: str, replace_settings: bool = True, newer_versions: bool = False, skip_deleted: bool = False) -> dict:
+    """Merges a full backup into this machine. Import replaces settings; cloud sync keeps local settings, takes
+    newer versions of existing datasets / reports and skips resources deleted here (skip_deleted). A manual import
+    restores deleted resources and forgets their deletion."""
     from ..dynamic import cipher
     from ..storage import write_dataset, write_report
     handle, db_copy = tempfile.mkstemp(suffix='.db'); os.close(handle)
@@ -157,6 +297,9 @@ def merge_backup(zip_path: str, replace_settings: bool = True, newer_versions: b
                 return value
             counts: dict[str, int] = {}
             plan: list[tuple[str, list[str], list[tuple]]] = []
+            local_tables = {row[0] for row in db.execute("select name from main.sqlite_master where type='table'")}
+            deleted = {row[0] for row in db.execute('select id from main.deleted_resources')} if 'deleted_resources' in local_tables else set()
+            restored: list[str] = []
             for table in MERGE_TABLES:
                 if table not in backup_tables:
                     continue
@@ -170,6 +313,11 @@ def merge_backup(zip_path: str, replace_settings: bool = True, newer_versions: b
                 rows = []
                 for row in db.execute(f'select {", ".join(shared)} from backup.{table}').fetchall():
                     item = dict(zip(shared, row))
+                    owner = item.get(DELETED_KEYS.get(table, ''))
+                    if owner in deleted:
+                        if skip_deleted:
+                            continue
+                        restored.append(owner)
                     if item[key] in existing:
                         if item[key] in versions and (item.get('version') or 0) > (versions[item[key]] or 0):
                             newer.append(tuple(item[name] for name in shared if name != key) + (item[key],))
@@ -212,6 +360,8 @@ def merge_backup(zip_path: str, replace_settings: bool = True, newer_versions: b
                 for table, names_, rows in updates:
                     db.executemany(f'update main.{table} set {", ".join(name + " = ?" for name in names_)} where {PRIMARY_KEYS.get(table, "id")} = ?', rows)
                     counts[LABELS.get(table, table) + '_updated'] = len(rows)
+                if restored:
+                    db.executemany('delete from main.deleted_resources where id = ?', [(value,) for value in set(restored)])
                 # Settings are replaced: the profile row.
                 if replace_settings and 'user_profile' in backup_tables:
                     shared = [name for name in columns(db, 'main', 'user_profile') if name in columns(db, 'backup', 'user_profile')]

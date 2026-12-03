@@ -19,7 +19,9 @@ export type ReportTab = { id: string; name: string; annotationIds?: string[]; an
 export type DatasetFolder = { id: string; name: string; datasetIds: string[] };
 export type CanvasGrid = { columns: number; rows: number };
 export type InsertSide = 'left' | 'right' | 'top' | 'bottom';
-export type Document = { rowScale?: number; colScale?: number; tabs?: ReportTab[]; datasetFolders?: DatasetFolder[]; datasetOwners?: Record<string, string>; orderedDatasets?: boolean; showGuides?: boolean; guideType?: 'thirds' | 'quarters' | 'sixths' | 'twelfths'; canvasWidth?: number; refreshSchedule?: { enabled: boolean; time: string; timezone: string }; highlightWeekends?: boolean; charts: Tile[]; filters: Filter[]; datasets: Dataset[]; grid?: CanvasGrid };
+// annotationTabs: per annotation dataset, the canvases (tab ids) that show it, set in the annotation settings panel;
+// a dataset without an entry keeps the older rule (its tab folder, or every tab, narrowed by each tab's annotationIds).
+export type Document = { annotationTabs?: Record<string, string[]>; rowScale?: number; colScale?: number; tabs?: ReportTab[]; datasetFolders?: DatasetFolder[]; datasetOwners?: Record<string, string>; orderedDatasets?: boolean; showGuides?: boolean; guideType?: 'thirds' | 'quarters'; canvasWidth?: number; refreshSchedule?: { enabled: boolean; time: string; timezone: string; serial?: string[]; depends_on?: string[] }; highlightWeekends?: boolean; charts: Tile[]; filters: Filter[]; datasets: Dataset[]; grid?: CanvasGrid };
 export type SavedReport = { id: string; pages?: number; published?: boolean; storage_path?: string; local_id?: number; fingerprint?: string; name: string; owner?: string | null; updated_at?: string | null };
 export function chartTitle(config: ChartConfig, dataset?: Dataset, filters: Filter[] = [], locale = getChartLocale()): string {
   if (config.type === 'filter') return config.title || ''; // shown exactly as set in the properties sidebar
@@ -355,7 +357,7 @@ export async function api(path: string, options?: RequestInit) {
   const response = await fetch('/api' + path, options);
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    const message = error.detail?.code === 'type_conversion_required' ? t('字段类型与部分数据不一致，请调整类型或确认转换') : error.detail?.code === 'source_query_failed' ? `${t('数据库查询失败')}：${error.detail.message}` : error.detail?.code === 'source_validation_failed' ? t(error.detail.message) : Array.isArray(error.detail) ? error.detail.map((entry: { msg: string }) => t(entry.msg.replace(/^Value error, /, ''))).join('; ') : t(typeof error.detail === 'string' ? error.detail : JSON.stringify(error.detail || response.statusText));
+    const message = error.detail?.code === 'type_conversion_required' ? t('字段类型与部分数据不一致，请调整类型或确认转换') : error.detail?.code === 'source_query_failed' ? `${t('数据库查询失败')}：${error.detail.message}` : error.detail?.code === 'source_validation_failed' ? t(error.detail.message) : error.detail?.code === 'source_fields_changed' ? `${t('查询结果缺少已配置的字段，请重新编辑数据集字段')}：${error.detail.message}` : Array.isArray(error.detail) ? error.detail.map((entry: { msg: string }) => t(entry.msg.replace(/^Value error, /, ''))).join('; ') : t(typeof error.detail === 'string' ? error.detail : JSON.stringify(error.detail || response.statusText));
     throw Object.assign(new Error(message), { detail: error.detail });
   }
   return response.status === 204 ? null : response.json();

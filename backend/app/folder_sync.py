@@ -11,7 +11,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from .db import SessionLocal
-from .models import Dataset, DatasetSnapshot, Dashboard, PublishedDashboard, DynamicSource, ResourceIdentity
+from .models import Dataset, DatasetSnapshot, Dashboard, DeletedResource, PublishedDashboard, DynamicSource, ResourceIdentity
 from .settings import settings
 from .storage import atomic_copy, dataset_dir, dataset_manifest_path, resource_identity, migrate_manifest
 
@@ -235,6 +235,8 @@ def synchronize_folders():
             for item in session.scalars(select(model)):
                 resource_identity(kind, item.id, session, item.id)
         datasets = {}
+        # A file left behind or copied back for a resource deleted here does not bring it back.
+        deleted = {item.id for item in session.scalars(select(DeletedResource).where(DeletedResource.kind.in_(('dataset', 'report'))))}
         for kind, paths, model in (
             ('dataset', settings.dataset_root.glob('*/*.json'), DatasetFile),
             ('report', settings.report_root.glob('*.json'), ReportFile),
@@ -246,6 +248,8 @@ def synchronize_folders():
                         raise ValueError('Invalid resource file path or size')
                     content = path.read_bytes()
                     data = model.model_validate_json(content.decode('utf-8-sig'))
+                    if str(data.id) in deleted and session.get(Dataset if kind == 'dataset' else Dashboard, str(data.id)) is None:
+                        continue
                     canonical = path.with_name(f'{data.fingerprint or data.id}.json')
                     if path != canonical and canonical.is_file():
                         continue

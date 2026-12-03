@@ -139,6 +139,6 @@ it('highlights weekend dates without changing weekday labels or source values', 
   expect(option.xAxis.axisLabel.formatter('2026-10-02')).toBe('2026-10-02');
   expect(option.xAxis.axisLabel.formatter('2026-10-03')).toBe('2026-10-03');
   expect(option.xAxis.axisLabel.formatter('2026-10-04')).toBe('2026-10-04');
-  expect(option.xAxis.splitArea.areaStyle.color).toEqual(['transparent', 'rgba(34, 197, 94, 0.06)', 'rgba(34, 197, 94, 0.06)']);
+  expect(option.series.find((series: any) => series.type === 'custom').data).toEqual([[1, 2]]);
   expect(option.series[0].data).toEqual([1, 2, 3]);
 });

@@ -14,7 +14,7 @@ export function queryDuration(seconds?: number | null): string {
 
 export function executionError(value?: string | null): string {
   if (!value) return '';
-  try { const error = JSON.parse(value); return typeof error === 'object' && error.message ? error.code === 'source_validation_failed' ? t(error.message) : `${t('数据库查询失败')}：${error.message}` : t(value); } catch { return t(value); }
+  try { const error = JSON.parse(value); return typeof error === 'object' && error.message ? error.code === 'source_validation_failed' ? t(error.message) : error.code === 'source_fields_changed' ? `${t('查询结果缺少已配置的字段，请重新编辑数据集字段')}：${error.message}` : `${t('数据库查询失败')}：${error.message}` : t(value); } catch { return t(value); }
 }
 
 export type DynamicSourceConfig = {

@@ -13,6 +13,8 @@
 
 - Follow `docs/ui-guidelines.md` (shared UI/UE rules derived from the Reports and Settings pages): reuse its tokens, page layouts, components and feedback patterns for every new page and feature, and add any new shared pattern to it.
 
+- Icons come only from Lucide (https://github.com/lucide-icons/lucide), through the `lucide-react` package mapped by name in `frontend/src/Icon.tsx` (static SVGs in `frontend/public` also use Lucide geometry). Do not draw custom icons.
+- Properties sidebar interaction: a secondary settings group is a single drill-in row (name on the left, current value and `›` on the right) that opens the group as a sub-page with a back button (`PropertyDrill`), not an inline collapsible section.
 - Keep buttons compact and sized to their labels; do not stretch them across available space. Repeated row actions must have equal widths and align.
 - Toasts last 3 seconds in total and fade out before disappearing.
 

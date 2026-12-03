@@ -22,6 +22,7 @@ import base64
 import secrets
 from .api.sources import router as sources_router
 from .api.scheduled_queries import router as scheduled_queries_router
+from .api.report_flow import router as report_flow_router
 from .api.access import router as access_router
 from .storage import materialize_existing
 from .connections import router as connections_router, migrate_connections
@@ -108,6 +109,15 @@ with engine.begin() as connection:
         connection.execute(text('ALTER TABLE scheduled_queries ADD COLUMN run_pid INTEGER'))
     if 'run_started_at' not in task_columns:
         connection.execute(text('ALTER TABLE scheduled_queries ADD COLUMN run_started_at TIMESTAMP'))
+    if 'report_id' not in task_columns:
+        connection.execute(text('ALTER TABLE scheduled_queries ADD COLUMN report_id VARCHAR(36)'))
+    if 'feeds' not in task_columns:
+        connection.execute(text('ALTER TABLE scheduled_queries ADD COLUMN feeds VARCHAR(36)'))
+    if 'position' not in task_columns:
+        connection.execute(text('ALTER TABLE scheduled_queries ADD COLUMN position INTEGER NOT NULL DEFAULT 0'))
+    if 'targets' not in task_columns:
+        connection.execute(text("ALTER TABLE scheduled_queries ADD COLUMN targets JSON NOT NULL DEFAULT '[]'"))
+        connection.execute(text("UPDATE scheduled_queries SET targets = json_array(feeds), feeds = NULL WHERE feeds IS NOT NULL"))
     if 'department_ids' not in {column['name'] for column in inspect(connection).get_columns('roles')}:
         connection.execute(text("ALTER TABLE roles ADD COLUMN department_ids JSON NOT NULL DEFAULT '[]'"))
 app.include_router(datasets_router)
@@ -117,6 +127,7 @@ app.include_router(cloud_sync_router)
 app.include_router(dashboards_router)
 app.include_router(profile_router)
 app.include_router(sources_router)
+app.include_router(report_flow_router)
 app.include_router(scheduled_queries_router)
 app.include_router(access_router)
 app.include_router(connections_router)

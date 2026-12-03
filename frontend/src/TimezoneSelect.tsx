@@ -28,8 +28,8 @@ export function TimezoneSelect({ value, onChange, disabled }: { value: string; o
       const utc = match ? offset.replace('GMT', 'UTC') : 'UTC+00:00';
       const city = cities[zone] ? translate('en', cities[zone]) : zone.split('/').slice(1).join(' / ').replaceAll('_', ' ') || translate('en', '协调世界时');
       const shortOffset = match ? `UTC${match[1]}${Number(match[2])}${Number(match[3]) ? ':' + match[3] : ''}` : 'UTC+0';
-      return { value: zone, label: `${utc} · ${city}`, search: `${zone} ${offset} ${utc} ${shortOffset} ${city} ${cities[zone] || ''} ${translate('en', cities[zone] || '')}`, minutes };
+      return { value: zone, label: `${utc} ${city}`, display: utc, search: `${zone} ${offset} ${utc} ${shortOffset} ${city} ${cities[zone] || ''} ${translate('en', cities[zone] || '')}`, minutes };
     }).sort((a, b) => a.minutes - b.minutes || a.label.localeCompare(b.label, locale));
   }, [value, locale]);
-  return <label className="timezone-select">{t('时区')}<SearchSelect value={value} options={options} onChange={onChange} disabled={disabled} label={t('时区')} placeholder={t('搜索城市或 UTC 时差')} /></label>;
+  return <div className="timezone-select"><span>{t('时区')}</span><SearchSelect value={value} options={options} onChange={onChange} disabled={disabled} label={t('时区')} placeholder={t('搜索城市或 UTC 时差')} fitContent /></div>;
 }

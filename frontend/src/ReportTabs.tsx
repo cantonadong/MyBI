@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { getChartLocale, t, translate } from './i18n';
 import { tabTitle } from './dashboard';
 import { Icon } from './Icon';
 import type { ReportTab } from './dashboard';
 
-export function ReportTabs({ tabs, activeId, readOnly = false, onSelect, onCreate, onCopy, onRename, onDelete, onReorder }: { tabs: ReportTab[]; activeId: string; readOnly?: boolean; onSelect: (id: string) => void; onCreate: (name: string) => void; onCopy: (id: string) => void; onRename: (id: string, name: string) => void; onDelete: (id: string) => void; onReorder: (ids: string[]) => void }) {
+export function ReportTabs({ tabs, activeId, readOnly = false, onSelect, onCreate, onCopy, onRename, onDelete, onReorder, badge }: { tabs: ReportTab[]; activeId: string; readOnly?: boolean; onSelect: (id: string) => void; onCreate: (name: string) => void; onCopy: (id: string) => void; onRename: (id: string, name: string) => void; onDelete: (id: string) => void; onReorder: (ids: string[]) => void; badge?: (tab: ReportTab) => ReactNode }) {
   // Tabs are reordered by dragging rows in the tab picker; the order is previewed locally and committed once on drop.
   const [order, setOrder] = useState<string[] | null>(null);
   const dragged = useRef('');
@@ -86,7 +86,7 @@ export function ReportTabs({ tabs, activeId, readOnly = false, onSelect, onCreat
             if (next < 0) return;
             event.preventDefault(); onSelect(tabs[next].id);
             document.getElementById('report-tab-' + tabs[next].id)?.focus({ preventScroll: true });
-          }}><span>{tabTitle(tab.name)}</span></button>
+          }}><span>{tabTitle(tab.name)}</span>{badge?.(tab)}</button>
         </div>)}
       </div>}
     </nav>

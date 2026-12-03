@@ -1,6 +1,7 @@
 """Report export/import as a zip: the report document, every dataset it uses, static data and dynamic source settings."""
 import io
 import json
+import re
 import threading
 import zipfile
 from contextlib import ExitStack
@@ -15,7 +16,7 @@ from sqlalchemy import select
 
 from ..db import SessionLocal
 from ..dynamic import Schedule, next_run, refresh
-from ..models import Dataset, DatasetSnapshot, DynamicSource, SavedConnection
+from ..models import Dashboard, Dataset, DatasetSnapshot, DynamicSource, SavedConnection
 from ..settings import settings
 from ..storage import dataset_dir, dataset_manifest_path, rollback_files, write_dataset
 from .dashboards import SaveDashboard, create_dashboard
@@ -33,6 +34,98 @@ class ExportReport(BaseModel):
 
 def dataset_ids(document: dict) -> list[str]:
     return list(dict.fromkeys([chart['datasetId'] for chart in document.get('charts', []) if chart.get('datasetId')] + [source['id'] for source in document.get('datasets', []) if isinstance(source, dict) and source.get('id')]))
+
+
+def file_part(name: str) -> str:
+    """A name usable as a Windows / macOS file or folder name."""
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', name or '').strip(' .')
+    return cleaned[:80] or 'untitled'
+
+
+@router.get('/{report_id}/export-sql')
+def export_sql(report_id: str):
+    """The report's SQL as a zip: one numbered folder per tab, in it one numbered folder per group of dynamic datasets
+    sharing upstream tasks (a dataset with its own chain is a group of one), holding the SQL in run order."""
+    from .report_flow import children_of, report_tasks
+    with SessionLocal() as session:
+        report = session.get(Dashboard, report_id)
+        if not report:
+            raise HTTPException(404, '报表不存在')
+        name, document = report.name, report.document
+        ids = dataset_ids(document)
+        sources = {item.dataset_id: dict(item.config) for item in session.scalars(select(DynamicSource).where(DynamicSource.dataset_id.in_(ids)))} if ids else {}
+        names = {item.id: item.name for item in session.scalars(select(Dataset).where(Dataset.id.in_(ids)))} if ids else {}
+        tasks = {item.id: {'name': item.name, 'sql': (item.config or {}).get('sql', ''), 'position': item.position} for item in report_tasks(session, report_id)}
+        feeders = children_of(report_tasks(session, report_id))
+
+    def own_sql(config: dict) -> str:
+        if config.get('sql'):
+            return config['sql']
+        if config.get('object_name'):  # a table / view source
+            return f"SELECT * FROM {'.'.join(part for part in (config.get('schema_name'), config['object_name']) if part)};"
+        return ''
+
+    def upstream(dataset_id: str) -> dict[str, int]:
+        # Task -> longest path to the dataset, so a task always comes after everything that runs before it.
+        depth: dict[str, int] = {}
+        def walk(node: str, level: int, trail: frozenset):
+            for task_id in feeders.get(node, []):
+                if task_id in trail or task_id not in tasks:
+                    continue
+                if level > depth.get(task_id, 0):
+                    depth[task_id] = level
+                walk(task_id, level + 1, trail | {task_id})
+        walk(dataset_id, 1, frozenset())
+        return depth
+
+    def bundles(members: list[str]) -> list[tuple[str, list[tuple[str, str]]]]:
+        """Datasets of one tab grouped by shared upstream tasks: each group is one folder holding the tasks (most
+        upstream first) and then its datasets in tab order. A group's folder is named after its dataset, or after
+        its most upstream task when several datasets share it."""
+        groups: list[tuple[list[str], dict[str, int]]] = []
+        for dataset_id in members:
+            depth = upstream(dataset_id)
+            joined = [group for group in groups if set(group[1]) & set(depth)]
+            merged_ids, merged_depth = [dataset_id], dict(depth)
+            for group in joined:
+                groups.remove(group)
+                merged_ids = group[0] + merged_ids
+                for task_id, level in group[1].items():
+                    merged_depth[task_id] = max(level, merged_depth.get(task_id, 0))
+            groups.append((sorted(merged_ids, key=members.index), merged_depth))
+        groups.sort(key=lambda group: members.index(group[0][0]))
+        result = []
+        for dataset_ids_, depth in groups:
+            order = sorted(depth, key=lambda task_id: (-depth[task_id], tasks[task_id]['position'], tasks[task_id]['name']))
+            steps = [(tasks[task_id]['name'], tasks[task_id]['sql']) for task_id in order] + [(names.get(value, value), own_sql(sources[value])) for value in dataset_ids_]
+            title = names.get(dataset_ids_[0], dataset_ids_[0]) if len(dataset_ids_) == 1 or not order else tasks[order[0]]['name']
+            result.append((title, steps))
+        return result
+
+    tabs = [tab for tab in document.get('tabs') or [] if isinstance(tab, dict)] or [{'id': 'main', 'name': '标签页 1'}]
+    folders = {folder.get('id'): folder.get('datasetIds') or [] for folder in document.get('datasetFolders') or [] if isinstance(folder, dict)}
+    placed: set[str] = set()
+    groups: list[tuple[str, list[str]]] = []
+    for tab in tabs:
+        members = [value for value in folders.get(tab.get('id'), []) if value in sources and value not in placed]
+        placed.update(members)
+        if members:
+            groups.append((tab.get('name') or '', members))
+    rest = [value for value in ids if value in sources and value not in placed]
+    if rest:
+        groups.append(('未分组', rest))
+    if not groups:
+        raise HTTPException(422, '报表中没有动态数据集，没有可导出的 SQL')
+    root = file_part(name)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for tab_index, (tab_name, members) in enumerate(groups, 1):
+            for group_index, (title, steps) in enumerate(bundles(members), 1):
+                folder = f'{root}/{tab_index:02d}_{file_part(tab_name)}/{group_index:02d}_{file_part(title)}'
+                for step_index, (step_name, sql) in enumerate(steps, 1):
+                    archive.writestr(f'{folder}/{step_index:02d}_{file_part(step_name)}.sql', (sql or '').rstrip() + '\n')
+    filename = quote(f'{name} SQL.zip')
+    return Response(buffer.getvalue(), media_type='application/zip', headers={'Content-Disposition': f"attachment; filename=\"report-sql.zip\"; filename*=UTF-8''{filename}"})
 
 
 @router.post('/export')

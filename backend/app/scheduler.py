@@ -9,6 +9,7 @@ from .db import SessionLocal
 from .dynamic import Schedule, refresh, utc_now
 from .models import Dashboard, DynamicSource
 from .api.cloud_sync import sync_if_due
+from .api.report_flow import start_flow
 from .api.scheduled_queries import due_ids, report_predecessors_done, run_query
 
 logger = logging.getLogger('mybi.scheduler')
@@ -21,7 +22,7 @@ def run(stop: Event):
             with SessionLocal() as session:
                 reports = list(session.scalars(select(Dashboard)))
                 managed = set()
-                report_ids = {}
+                flows: list[tuple[str, list[str], object]] = []
                 for report in reports:
                     if 'refreshSchedule' not in report.document:
                         continue
@@ -42,14 +43,22 @@ def run(stop: Event):
                         or_(DynamicSource.last_run_at.is_(None), DynamicSource.last_run_at < cutoff),
                         or_(DynamicSource.lease_until.is_(None), DynamicSource.lease_until <= now),
                     ))
-                    for identity in candidates:
-                        report_ids[identity] = max(report_ids.get(identity, cutoff), cutoff)
+                    pending = [identity for identity in candidates if not session.get(DynamicSource, identity).config.get('sync_requires_connection')]
+                    if pending:
+                        flows.append((report.id, pending, cutoff))
                 ids = list(session.scalars(select(DynamicSource.dataset_id).where(
                     DynamicSource.next_run_at <= now,
                     or_(DynamicSource.lease_until.is_(None), DynamicSource.lease_until <= now),
                 ).order_by(DynamicSource.next_run_at)))
                 ids = [identity for identity in ids if identity not in managed]
-            for dataset_id in [*sorted(report_ids), *ids]:
+            # A due report runs its flow in the background (upstream tasks first, then its datasets); one still running
+            # is left alone, and a dataset already refreshed since the due time is not refreshed again.
+            for report_id, dataset_ids, cutoff in flows:
+                try:
+                    start_flow(report_id, dataset_ids, scheduled_after=cutoff)
+                except Exception:
+                    logger.warning('Scheduled refresh of report %s could not start.', report_id)
+            for dataset_id in ids:
                 if stop.is_set():
                     break
                 with SessionLocal() as session:
@@ -57,7 +66,7 @@ def run(stop: Event):
                     if not source or source.config.get('sync_requires_connection'):
                         continue
                 try:
-                    refresh(dataset_id, force=True, due_only=dataset_id not in report_ids, scheduled_after=report_ids.get(dataset_id))
+                    refresh(dataset_id, force=True, due_only=True)
                 except Exception:
                     logger.warning('Scheduled refresh failed for dataset %s; see dataset execution status.', dataset_id)
             for query_id in due_ids(utc_now()):

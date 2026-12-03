@@ -11,6 +11,19 @@ def new_id() -> str:
     return str(uuid4())
 
 
+class DeletedResource(Base):
+    """Reports, datasets, scheduled tasks and Portals deleted on this machine (or removed by a cloud sync). Folder sync
+    does not re-import their files, so a deletion stays deleted."""
+    __tablename__ = 'deleted_resources'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20))
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+def remember_deleted(session, kind: str, resource_id: str):
+    session.merge(DeletedResource(id=resource_id, kind=kind, deleted_at=datetime.now(timezone.utc)))
+
+
 class ResourceIdentity(Base):
     __tablename__ = 'resource_identities'
     __table_args__ = (UniqueConstraint('kind', 'resource_id'), {'sqlite_autoincrement': True})
@@ -76,6 +89,13 @@ class ScheduledQuery(Base):
     run_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Predecessor task ids: a due run waits until each has succeeded since this task's last run.
     depends_on: Mapped[list] = mapped_column(JSON, default=list)
+    # Upstream task of a report's refresh (定时任务 dialog in the report editor): it belongs to report_id, runs before
+    # each of `targets` (dynamic datasets of the report or other upstream tasks; one task may feed several) within the
+    # report's run, never on its own schedule, and is ordered among the tasks feeding the same node by position.
+    report_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    targets: Mapped[list] = mapped_column(JSON, default=list)
+    feeds: Mapped[str | None] = mapped_column(String(36), nullable=True)  # legacy single target, moved into targets
+    position: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class SavedConnection(Base):

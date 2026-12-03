@@ -6,6 +6,7 @@ import { Icon } from './Icon';
 import { Pagination } from './Pagination';
 import { confirmAction } from './confirmAction';
 import { copyText } from './PublicAccessSettings';
+import { BatchBar, PageCheckbox, RowCheckbox, deleteAction, runEach, useSelection } from './BatchSelection';
 import './search-select.css';
 
 type User = { id: string; username: string; email: string; current?: boolean };
@@ -72,6 +73,8 @@ export function PortalsPage({ onMessage }: { onMessage: (text: string) => void }
   const [reports] = useList<ReportRef>('/dashboards', setError);
   const [form, setForm] = useState<{ id?: string; name: string; report_ids: string[] } | null>(null), [busy, setBusy] = useState(false), [requestedPage, setPage] = useState(0);
   const page = pageOf(requestedPage, portals.length);
+  const portalRows = portals.slice(page * 10, (page + 1) * 10), portalIds = portals.map(item => item.id), selection = useSelection(portalIds);
+  const removeMany = (ids: string[]) => runEach(ids, async value => { await api(`/portals/${value}`, { method: 'DELETE' }); setPortals(previous => previous.filter(item => item.id !== value)); }).then(() => undefined);
   const run = async (work: () => Promise<void>) => { setBusy(true); setError(''); try { await work(); } catch (error) { setError((error as Error).message); } finally { setBusy(false); } };
   const save = () => run(async () => {
     const saved: PortalItem = await api(form!.id ? `/portals/${form!.id}` : '/portals', { ...json({ name: form!.name, report_ids: form!.report_ids }), method: form!.id ? 'PUT' : 'POST' });
@@ -82,24 +85,24 @@ export function PortalsPage({ onMessage }: { onMessage: (text: string) => void }
   const link = (portal: PortalItem) => window.location.origin + '/portal/' + encodeURIComponent(portal.id);
   const toggleReport = (reportId: string, checked: boolean) => setForm(previous => previous && ({ ...previous, report_ids: checked ? [...previous.report_ids, reportId] : previous.report_ids.filter(value => value !== reportId) }));
   return <section className="access-section">
-    <header className="reports-heading"><h2>Portal</h2>{!form && <button className="primary" onClick={() => { setForm({ name: '', report_ids: [] }); setError(''); }}>{t('新建')}</button>}</header>
+    <header className="reports-heading"><h2>Portal</h2>{!form && <button className="primary" onClick={() => { setForm({ name: '', report_ids: [] }); setError(''); }}>{t('新建')}</button>}{!form && <BatchBar selection={selection} selectable={portalIds} disabled={busy} onMessage={onMessage} actions={[deleteAction(removeMany, '确定删除所选的 {0} 个 Portal？')]} />}</header>
     {form ? <div className="settings-card access-form"><fieldset disabled={busy}>
       <label>{t('Portal 名称')}<input value={form.name} maxLength={255} onChange={event => setForm({ ...form, name: event.target.value })} /></label>
       <div className="access-field"><span>{t('包含的报表')}</span><div className="access-checklist">{reports.length ? reports.map(report => <label key={report.id}><input type="checkbox" checked={form.report_ids.includes(report.id)} onChange={event => toggleReport(report.id, event.target.checked)} /><span>{report.name}</span>{!report.published && <small>{t('（未发布，Portal 中暂不显示）')}</small>}</label>) : <small>{t('暂无已保存的报表')}</small>}</div><small>{t('Portal 左侧菜单按勾选顺序显示已发布的报表')}</small></div>
       <div className="source-actions"><button type="button" onClick={() => { setForm(null); setError(''); }}>{t('取消')}</button><button type="button" className="primary" disabled={!form.name.trim()} onClick={() => void save()}>{busy ? t('处理中…') : t('保存')}</button></div>
     </fieldset></div> : <>
-      <table className="reports-table access-table portals-table"><thead><tr><th>{t('名称')}</th><th>ID</th><th>{t('包含的报表')}</th><th><span className="report-actions-heading">{t('操作')}</span></th></tr></thead><tbody>
-        {portals.length ? portals.slice(page * 10, (page + 1) * 10).map(portal => <tr key={portal.id}>
-          <td><button className="report-name" disabled={busy} onClick={() => setForm({ id: portal.id, name: portal.name, report_ids: portal.reports.map(report => report.id) })}>{portal.name}</button></td>
+      <table className="reports-table access-table portals-table"><thead><tr><th><span className="select-cell"><PageCheckbox selection={selection} pageIds={portalRows.map(item => item.id)} disabled={busy} />{t('名称')}</span></th><th>ID</th><th>{t('包含的报表')}</th><th><span className="report-actions-heading">{t('操作')}</span></th></tr></thead><tbody>
+        {portals.length ? portalRows.map(portal => <tr key={portal.id}>
+          <td><span className="select-cell"><RowCheckbox selection={selection} id={portal.id} label={portal.name} disabled={busy} /><button className="report-name" disabled={busy} onClick={() => setForm({ id: portal.id, name: portal.name, report_ids: portal.reports.map(report => report.id) })}>{portal.name}</button></span></td>
           <td className="report-id">{portal.local_id}</td>
           <td title={portal.reports.map(report => report.name).join(', ')}>{portal.reports.length ? portal.reports.map(report => report.name).join(', ') : '—'}</td>
           <td><div className="report-actions">
-            <button disabled={busy} onClick={() => void run(async () => { await copyText(link(portal)); onMessage(t('Portal 链接已复制')); })}><Icon name="link" />{t('复制链接')}</button>
+            <button disabled={busy} onClick={() => void run(async () => { await copyText(link(portal)); onMessage(t('Portal 链接已复制')); })} title={t('复制链接')} aria-label={t('复制链接')}><Icon name="link" /></button>
             <form action={link(portal)} target="_blank" rel="noopener">
-              <button type="submit" disabled={busy}><Icon name="view" />{t('查看')}</button>
+              <button type="submit" disabled={busy} title={t('查看')} aria-label={t('查看')}><Icon name="view" /></button>
             </form>
-            <button disabled={busy} onClick={() => setForm({ id: portal.id, name: portal.name, report_ids: portal.reports.map(report => report.id) })}><Icon name="edit" />{t('编辑')}</button>
-            <button className="report-delete" disabled={busy} onClick={() => void remove(portal)}><Icon name="delete" />{t('删除')}</button>
+            <button disabled={busy} onClick={() => setForm({ id: portal.id, name: portal.name, report_ids: portal.reports.map(report => report.id) })} title={t('编辑')} aria-label={t('编辑')}><Icon name="edit" /></button>
+            <button className="report-delete" disabled={busy} onClick={() => void remove(portal)} title={t('删除')} aria-label={t('删除')}><Icon name="delete" /></button>
           </div></td>
         </tr>) : <tr><td colSpan={4} className="reports-empty">{t('暂无 Portal')}</td></tr>}
       </tbody></table>
@@ -119,6 +122,8 @@ export function UsersPage({ onMessage }: { onMessage: (text: string) => void }) 
   const [roles] = useList<RoleItem>('/roles', setError);
   const [form, setForm] = useState<{ id?: string; current?: boolean; username: string; email: string; departments: Department[]; role_ids: string[] } | null>(null), [busy, setBusy] = useState(false), [requestedPage, setPage] = useState(0);
   const page = pageOf(requestedPage, users.length);
+  const userRows = users.slice(page * 10, (page + 1) * 10), userIds = users.filter(user => !user.current).map(user => user.id), selection = useSelection(userIds);
+  const removeMany = (ids: string[]) => runEach(ids, async value => { await api(`/users/${value}`, { method: 'DELETE' }); setUsers(previous => previous.filter(item => item.id !== value)); }).then(() => undefined);
   const run = async (work: () => Promise<void>) => { setBusy(true); setError(''); try { await work(); } catch (error) { setError((error as Error).message); } finally { setBusy(false); } };
   const save = () => run(async () => {
     const saved: ManagedUser = await api(form!.id ? `/users/${form!.id}` : '/users', { ...json({ username: form!.username, email: form!.email, department_ids: form!.departments.map(department => department.id), role_ids: form!.role_ids }), method: form!.id ? 'PUT' : 'POST' });
@@ -128,7 +133,7 @@ export function UsersPage({ onMessage }: { onMessage: (text: string) => void }) 
   const remove = async (user: ManagedUser) => { if (await confirmAction(t('确定删除用户“{0}”？会同时从角色和报表权限中移除。', user.username))) await run(async () => { await api(`/users/${user.id}`, { method: 'DELETE' }); setUsers(previous => previous.filter(item => item.id !== user.id)); }); };
   const edit = (user: ManagedUser) => { setForm({ id: user.id, current: user.current, username: user.username, email: user.email, departments: user.departments, role_ids: user.roles.map(role => role.id) }); setError(''); };
   return <section className="access-section">
-    <header className="reports-heading"><h2>{t('用户管理')}</h2>{!form && <button className="primary" onClick={() => { setForm({ username: '', email: '', departments: [], role_ids: [] }); setError(''); }}>{t('新建')}</button>}</header>
+    <header className="reports-heading"><h2>{t('用户管理')}</h2>{!form && <button className="primary" onClick={() => { setForm({ username: '', email: '', departments: [], role_ids: [] }); setError(''); }}>{t('新建')}</button>}{!form && <BatchBar selection={selection} selectable={userIds} disabled={busy} onMessage={onMessage} actions={[deleteAction(removeMany, '确定删除所选的 {0} 个用户？会同时从角色和报表权限中移除。')]} />}</header>
     {form ? <div className="settings-card access-form"><fieldset disabled={busy}>
       <label>{t('用户名')}<input value={form.username} maxLength={255} readOnly={form.current} placeholder={t('留空时使用邮箱 @ 前的部分')} onChange={event => setForm({ ...form, username: event.target.value })} /></label>
       <label>{t('邮箱')}<input type="email" value={form.email} maxLength={255} readOnly={form.current} onChange={event => setForm({ ...form, email: event.target.value })} /></label>
@@ -137,14 +142,14 @@ export function UsersPage({ onMessage }: { onMessage: (text: string) => void }) 
       <div className="access-field"><span>{t('角色')}</span><div className="access-checklist">{roles.length ? roles.map(role => <label key={role.id}><input type="checkbox" checked={form.role_ids.includes(role.id)} onChange={event => setForm({ ...form, role_ids: event.target.checked ? [...form.role_ids, role.id] : form.role_ids.filter(value => value !== role.id) })} /><span>{role.name}</span></label>) : <small>{t('暂无角色，请先在角色管理中创建')}</small>}</div><small>{t('一个用户可以属于多个角色')}</small></div>
       <div className="source-actions"><button type="button" onClick={() => { setForm(null); setError(''); }}>{t('取消')}</button><button type="button" className="primary" disabled={!form.username.trim() && !form.email.trim()} onClick={() => void save()}>{busy ? t('处理中…') : t('保存')}</button></div>
     </fieldset></div> : <>
-      <table className="reports-table access-table users-table"><thead><tr><th>{t('用户名')}</th><th>ID</th><th>{t('邮箱')}</th><th>{t('部门')}</th><th>{t('角色')}</th><th><span className="report-actions-heading">{t('操作')}</span></th></tr></thead><tbody>
-        {users.length ? users.slice(page * 10, (page + 1) * 10).map(user => <tr key={user.id}>
-          <td><button className="report-name" disabled={busy} onClick={() => edit(user)}>{user.username}</button>{user.current && <span className="access-tag">{t('当前账号')}</span>}</td>
+      <table className="reports-table access-table users-table"><thead><tr><th><span className="select-cell"><PageCheckbox selection={selection} pageIds={userRows.filter(user => !user.current).map(user => user.id)} disabled={busy} />{t('用户名')}</span></th><th>ID</th><th>{t('邮箱')}</th><th>{t('部门')}</th><th>{t('角色')}</th><th><span className="report-actions-heading">{t('操作')}</span></th></tr></thead><tbody>
+        {users.length ? userRows.map(user => <tr key={user.id}>
+          <td><span className="select-cell"><RowCheckbox selection={selection} id={user.id} label={user.username} disabled={busy || user.current} /><button className="report-name" disabled={busy} onClick={() => edit(user)}>{user.username}</button>{user.current && <span className="access-tag">{t('当前账号')}</span>}</span></td>
           <td className="report-id">{user.local_id}</td>
           <td title={user.email}>{user.email || '—'}</td>
           <td title={user.departments.map(department => department.name).join(', ')}>{user.departments.length ? user.departments.map(department => department.name).join(', ') : '—'}</td>
           <td title={user.roles.map(role => role.name).join(', ')}>{user.roles.length ? user.roles.map(role => role.name).join(', ') : '—'}</td>
-          <td><div className="report-actions"><button disabled={busy} onClick={() => edit(user)}><Icon name="edit" />{t('编辑')}</button><button className="report-delete" disabled={busy || user.current} title={user.current ? t('当前账号不能删除') : undefined} onClick={() => void remove(user)}><Icon name="delete" />{t('删除')}</button></div></td>
+          <td><div className="report-actions"><button disabled={busy} onClick={() => edit(user)} title={t('编辑')} aria-label={t('编辑')}><Icon name="edit" /></button><button className="report-delete" disabled={busy || user.current} title={user.current ? t('当前账号不能删除') : undefined} onClick={() => void remove(user)}><Icon name="delete" /></button></div></td>
         </tr>) : <tr><td colSpan={6} className="reports-empty">{t('暂无用户')}</td></tr>}
       </tbody></table>
       <Pagination page={page} total={users.length} onChange={setPage} disabled={busy} />
@@ -159,6 +164,8 @@ export function RolesPage({ onMessage }: { onMessage: (text: string) => void }) 
   const [roles, setRoles] = useList<RoleItem>('/roles', setError);
   const [form, setForm] = useState<{ id?: string; name: string; members: User[]; departments: Department[] } | null>(null), [busy, setBusy] = useState(false), [requestedPage, setPage] = useState(0);
   const page = pageOf(requestedPage, roles.length);
+  const roleRows = roles.slice(page * 10, (page + 1) * 10), roleIds = roles.map(role => role.id), selection = useSelection(roleIds);
+  const removeMany = (ids: string[]) => runEach(ids, async value => { await api(`/roles/${value}`, { method: 'DELETE' }); setRoles(previous => previous.filter(item => item.id !== value)); }).then(() => undefined);
   const run = async (work: () => Promise<void>) => { setBusy(true); setError(''); try { await work(); } catch (error) { setError((error as Error).message); } finally { setBusy(false); } };
   const save = () => run(async () => {
     const saved: RoleItem = await api(form!.id ? `/roles/${form!.id}` : '/roles', { ...json({ name: form!.name, member_ids: form!.members.map(user => user.id), department_ids: form!.departments.map(department => department.id) }), method: form!.id ? 'PUT' : 'POST' });
@@ -168,21 +175,21 @@ export function RolesPage({ onMessage }: { onMessage: (text: string) => void }) 
   const remove = async (role: RoleItem) => { if (await confirmAction(t('确定删除角色“{0}”？报表权限中的该角色也会移除。', role.name))) await run(async () => { await api(`/roles/${role.id}`, { method: 'DELETE' }); setRoles(previous => previous.filter(item => item.id !== role.id)); }); };
   const edit = (role: RoleItem) => { setForm({ id: role.id, name: role.name, members: role.members, departments: role.departments }); setError(''); };
   return <section className="access-section">
-    <header className="reports-heading"><h2>{t('角色管理')}</h2>{!form && <button className="primary" onClick={() => { setForm({ name: '', members: [], departments: [] }); setError(''); }}>{t('新建')}</button>}</header>
+    <header className="reports-heading"><h2>{t('角色管理')}</h2>{!form && <button className="primary" onClick={() => { setForm({ name: '', members: [], departments: [] }); setError(''); }}>{t('新建')}</button>}{!form && <BatchBar selection={selection} selectable={roleIds} disabled={busy} onMessage={onMessage} actions={[deleteAction(removeMany, '确定删除所选的 {0} 个角色？报表权限中的这些角色也会移除。')]} />}</header>
     {form ? <div className="settings-card access-form"><fieldset disabled={busy}>
       <label>{t('角色名称')}<input value={form.name} maxLength={255} onChange={event => setForm({ ...form, name: event.target.value })} /></label>
       <div className="access-field"><span>{t('部门')}</span><DepartmentPicker label={t('部门')} value={form.departments} onChange={departments => setForm({ ...form, departments })} /><small>{t('部门内的所有用户都属于该角色')}</small></div>
       <div className="access-field"><span>{t('用户')}</span><UserPicker label={t('用户')} value={form.members} onChange={members => setForm({ ...form, members })} /><small>{t('一个用户可以属于多个角色')}</small></div>
       <div className="source-actions"><button type="button" onClick={() => { setForm(null); setError(''); }}>{t('取消')}</button><button type="button" className="primary" disabled={!form.name.trim()} onClick={() => void save()}>{busy ? t('处理中…') : t('保存')}</button></div>
     </fieldset></div> : <>
-      <table className="reports-table access-table roles-table"><thead><tr><th>{t('名称')}</th><th>ID</th><th>{t('部门')}</th><th>{t('用户')}</th><th>{t('成员数')}</th><th><span className="report-actions-heading">{t('操作')}</span></th></tr></thead><tbody>
-        {roles.length ? roles.slice(page * 10, (page + 1) * 10).map(role => <tr key={role.id}>
-          <td><button className="report-name" disabled={busy} onClick={() => edit(role)}>{role.name}</button></td>
+      <table className="reports-table access-table roles-table"><thead><tr><th><span className="select-cell"><PageCheckbox selection={selection} pageIds={roleRows.map(role => role.id)} disabled={busy} />{t('名称')}</span></th><th>ID</th><th>{t('部门')}</th><th>{t('用户')}</th><th>{t('成员数')}</th><th><span className="report-actions-heading">{t('操作')}</span></th></tr></thead><tbody>
+        {roles.length ? roleRows.map(role => <tr key={role.id}>
+          <td><span className="select-cell"><RowCheckbox selection={selection} id={role.id} label={role.name} disabled={busy} /><button className="report-name" disabled={busy} onClick={() => edit(role)}>{role.name}</button></span></td>
           <td className="report-id">{role.local_id}</td>
           <td title={role.departments.map(department => department.name).join(', ')}>{role.departments.length ? role.departments.map(department => department.name).join(', ') : '—'}</td>
           <td title={role.members.map(user => user.email || user.username).join(', ')}>{role.members.length ? role.members.map(user => user.username).join(', ') : '—'}</td>
           <td>{role.member_count}</td>
-          <td><div className="report-actions"><button disabled={busy} onClick={() => edit(role)}><Icon name="edit" />{t('编辑')}</button><button className="report-delete" disabled={busy} onClick={() => void remove(role)}><Icon name="delete" />{t('删除')}</button></div></td>
+          <td><div className="report-actions"><button disabled={busy} onClick={() => edit(role)} title={t('编辑')} aria-label={t('编辑')}><Icon name="edit" /></button><button className="report-delete" disabled={busy} onClick={() => void remove(role)} title={t('删除')} aria-label={t('删除')}><Icon name="delete" /></button></div></td>
         </tr>) : <tr><td colSpan={6} className="reports-empty">{t('暂无角色')}</td></tr>}
       </tbody></table>
       <Pagination page={page} total={roles.length} onChange={setPage} disabled={busy} />
@@ -227,7 +234,7 @@ export function PermissionsPage({ onMessage, openReportId, onOpened }: { onMessa
           <td className="report-id">{item.local_id}</td>
           <td title={item.roles.map(role => role.name).join(', ')}>{item.roles.length ? item.roles.map(role => role.name).join(', ') : item.users.length ? '—' : everyone}</td>
           <td title={item.users.map(user => user.email || user.username).join(', ')}>{item.users.length ? item.users.map(user => user.username).join(', ') : item.roles.length ? '—' : everyone}</td>
-          <td><div className="report-actions"><button disabled={busy} onClick={() => edit(item)}><Icon name="edit" />{t('编辑')}</button></div></td>
+          <td><div className="report-actions"><button disabled={busy} onClick={() => edit(item)} title={t('编辑')} aria-label={t('编辑')}><Icon name="edit" /></button></div></td>
         </tr>) : <tr><td colSpan={5} className="reports-empty">{t('暂无已保存的报表')}</td></tr>}
       </tbody></table>
       <Pagination page={page} total={items.length} onChange={setPage} disabled={busy} />

@@ -378,6 +378,8 @@ def save_portal(portal_id: str, body: PortalBody):
 def delete_portal(portal_id: str):
     with SessionLocal.begin() as session:
         session.execute(delete(Portal).where(Portal.id == portal_id))
+        from ..models import remember_deleted
+        remember_deleted(session, 'portal', portal_id)
 
 
 @router.get('/portal-view/{portal_id}')
