@@ -200,6 +200,10 @@ def merge_remote(remote_zip: str, local_zip: str) -> tuple[dict, bool]:
             # its uploads looks like a fresh edit of every record it holds and would overwrite newer work here.
             if outdated(remote, local):
                 raise OutdatedUpload
+            # The reverse: an upload from a newer MyBI would lose the columns this one lacks (e.g. a report's upstream
+            # tasks' report_id / targets) and spread that loss back. Stop until this machine is updated.
+            if outdated(local, remote):
+                raise HTTPException(409, '云端数据来自更新版本的 MyBI，请先更新本机 MyBI 再同步')
             base = sqlite3.connect(f'file:{BASE.as_posix()}?mode=ro', uri=True) if BASE.is_file() else None
             R = {table: table_rows(remote, table) for table in REPLACE_TABLES}
             L = {table: table_rows(local, table) for table in REPLACE_TABLES}
