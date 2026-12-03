@@ -48,7 +48,7 @@
 - 表格：`<table className="reports-table">`，白底 + 1px 边框，单元格内边距 `10px 17px`，字号 12px。
   - 名称列用 `<button className="report-name">`，悬停变强调色；
   - ID 列只显示自增 ID（接口字段 `local_id`，`td.report-id`），不显示 UUID / 指纹；“复制 ID”复制的也是自增 ID。每类实体（数据集、报表、定时任务、Portal、用户、角色…）各自从 1 开始编号（`resource_identities.number`），新实体类型直接调用 `resource_identity(kind, …)` 即可获得编号；
-   - 操作列用 `<div className="report-actions">`，所有列表页的行操作一律是**仅图标**按钮（28×28，16px 图标，间隔 6px，从左对齐，“操作”标题与按钮组左边缘对齐，列宽随内容收缩），按钮文字放在 `title` 和 `aria-label`（悬停提示 + 读屏），不再显示文字；删除、终止等危险操作加 `report-delete`（红色）。列表顶部的新建 / 导入 / 批量操作按钮仍是图标 + 文字；
+   - 操作列用 `<div className="report-actions">`，所有列表页的行操作一律是**仅图标**按钮（24×24，16px 图标，间隔 6px，按钮组右对齐，“操作”标题的左边缘与该列最左侧按钮的左边缘对齐（`actionsHeading.ts` 按表格里最宽的按钮组测出 `--actions-width`）；操作单元格上下内边距 8px，行高与普通文字行一致；列占表格剩余宽度，单元格不裁剪按钮），按钮文字放在 `title` 和 `aria-label`（悬停提示 + 读屏），不再显示文字；删除、终止等危险操作加 `report-delete`（红色）。列表顶部的新建 / 导入 / 批量操作按钮仍是图标 + 文字；
   - 空状态：`<td colSpan={列数} className="reports-empty">暂无…</td>`（高 120px，居中，次要文字色）。
 - 悬停高亮：所有列表（表格行、下拉选项、菜单列表、结果列表）鼠标悬停的当前行用 `--ui-hover`（#eef0ff）背景高亮；全局规则在 `styles.css` 末尾，新列表无需另写，自带行底色的表格（如字段设置）用自己的同色系加深色作为悬停色。
 - 分页：所有数据列表用 `<Pagination>`，每页 10 行，放在表格下方并水平居中（`.reports-page .table-pagination`，无论嵌套多深）。翻页循环：第一页点“上一页”到最后一页，最后一页点“下一页”回到第一页；只有一页时两个按钮禁用。

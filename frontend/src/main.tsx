@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./styles.css";
+import './actionsHeading';
 import { t } from './i18n';
 
 // crypto.randomUUID only exists on https/localhost; servers opened over plain http (e.g. http://192.168.x.x:8000) need this fallback.
