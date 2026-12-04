@@ -1,12 +1,14 @@
 """Settings → cloud sync: machines share one WebDAV folder; changes made on either side reach the other (two-way).
-Each sync: when another machine uploaded after this one last synced, its upload is merged here record by record
-against the content both sides last agreed on (data/cloud-sync-base.db): a record added, changed or deleted on only
-one side takes that side's state; changed on both, the higher version wins, else this machine's edit. Passwords, the
+Each sync: every other machine's newest upload not handled yet is merged here record by record against the content
+both sides last shared (this machine's upload that the other had merged, named in its cloud-sync.json): a record
+added, changed or deleted on only one side takes that side's state; changed on both, the higher version wins, else
+this machine's edit. Passwords, the
 local account, profile, settings and run state stay, and a local copy is kept first in data/cloud-sync-backups.
 Then, if content here differs from the cloud, this machine uploads its full backup (no passwords) and keeps its
 latest backups. Runs every 30 minutes when enabled, or on demand."""
 import base64
 import hashlib
+import io
 import json
 import logging
 import os
@@ -38,6 +40,7 @@ FOLDER = 'MyBI'
 INTERVAL = timedelta(minutes=30)
 KEEP = 48
 NAME = re.compile(r'MyBI-(.+)-(\d{8}T\d{6}Z)\.zip')
+SYNC_STATE = 'cloud-sync.json'  # in each upload: the uploads of other machines merged into it
 running = threading.Lock()
 
 
@@ -93,7 +96,7 @@ def remote_files(config: dict) -> list[str]:
 def content_hash(zip_path: str) -> str:
     # Same content → same hash (the manifest only adds the export time).
     with zipfile.ZipFile(zip_path) as archive:
-        return hashlib.sha256(json.dumps(sorted((item.filename, item.CRC, item.file_size) for item in archive.infolist() if item.filename != 'manifest.json')).encode()).hexdigest()
+        return hashlib.sha256(json.dumps(sorted((item.filename, item.CRC, item.file_size) for item in archive.infolist() if item.filename not in ('manifest.json', SYNC_STATE))).encode()).hexdigest()
 
 
 def stamp(name: str) -> str:
@@ -182,9 +185,10 @@ def outdated(remote, local) -> bool:
     return any(table in have and columns(local, table) - columns(remote, table) for table in REPLACE_TABLES if table in tables(local))
 
 
-def merge_remote(remote_zip: str, local_zip: str) -> tuple[dict, bool]:
-    """Merges another machine's upload into this machine record by record (three-way against BASE).
-    Returns (records taken from the cloud per kind, whether this machine holds changes the cloud lacks)."""
+def merge_remote(remote_zip: str, local_zip: str, base_db: Path | None = BASE) -> tuple[dict, bool]:
+    """Merges another machine's upload into this machine record by record, three-way against base_db: the content
+    both last shared (None: no common content yet). Returns (records taken from the cloud per kind, whether this
+    machine holds changes the cloud lacks)."""
     handle, remote_db = tempfile.mkstemp(suffix='.db'); os.close(handle)
     handle, local_db = tempfile.mkstemp(suffix='.db'); os.close(handle)
     handle, merged_zip = tempfile.mkstemp(suffix='.zip'); os.close(handle)
@@ -204,7 +208,7 @@ def merge_remote(remote_zip: str, local_zip: str) -> tuple[dict, bool]:
             # tasks' report_id / targets) and spread that loss back. Stop until this machine is updated.
             if outdated(local, remote):
                 raise HTTPException(409, '云端数据来自更新版本的 MyBI，请先更新本机 MyBI 再同步')
-            base = sqlite3.connect(f'file:{BASE.as_posix()}?mode=ro', uri=True) if BASE.is_file() else None
+            base = sqlite3.connect(f'file:{base_db.as_posix()}?mode=ro', uri=True) if base_db and base_db.is_file() else None
             R = {table: table_rows(remote, table) for table in REPLACE_TABLES}
             L = {table: table_rows(local, table) for table in REPLACE_TABLES}
             B = {table: table_rows(base, table) for table in REPLACE_TABLES} if base else None
@@ -317,6 +321,25 @@ def merge_remote(remote_zip: str, local_zip: str) -> tuple[dict, bool]:
             Path(path).unlink(missing_ok=True)
 
 
+def common_base(config: dict, machine: str, remote_zip: str, files: list[str], target: Path) -> tuple[Path | None, str | None]:
+    """The content this machine and the uploader last shared: this machine's own upload that the uploader had merged
+    (named in the upload's SYNC_STATE). Comparing against this machine's latest content instead made every change
+    the uploader had not received yet look like the uploader reverting it, so stale values overwrote newer ones.
+    Returns (base database or None when the two share nothing yet, the acknowledged stamp)."""
+    with zipfile.ZipFile(remote_zip) as archive:
+        if SYNC_STATE not in archive.namelist():
+            return BASE, None  # uploaded by a MyBI before this: what this machine last synced, as before
+        ack = (json.loads(archive.read(SYNC_STATE)).get('merged') or {}).get(machine)
+    if not ack:
+        return None, None
+    name = f'MyBI-{machine}-{ack}.zip'
+    if name not in files:
+        return BASE, ack  # shortcut: falls back to the last synced content if that upload was removed by hand
+    with zipfile.ZipFile(io.BytesIO(dav(config, 'GET', name))) as archive, archive.open('database/mybi.db') as source, open(target, 'wb') as output:
+        shutil.copyfileobj(source, output)
+    return target, ack
+
+
 def sync() -> dict:
     if not running.acquire(blocking=False):
         raise HTTPException(409, '正在同步，请稍后再试')
@@ -333,30 +356,51 @@ def sync() -> dict:
             config['synced_stamp'] = max(merged + [stamp(name) for name in files if NAME.fullmatch(name)[1] == machine], default='')
             config['synced_hash'] = config.get('uploaded_hash')
         config.pop('imported', None); config.pop('uploaded_hash', None)
-        newest = max(files, key=stamp, default=None)
+        latest: dict[str, str] = {}  # each other machine's newest upload
+        for name in files:
+            owner = NAME.fullmatch(name)[1]
+            if owner != machine and (owner not in latest or stamp(name) > stamp(latest[owner])):
+                latest[owner] = name
+        # Per machine: `seen` = its newest upload already handled, `merged` = its newest upload merged here (sent to the
+        # others in SYNC_STATE), `acked` = this machine's upload that it had merged (kept in the cloud as common base).
+        if 'seen' not in config:
+            # Upgrade: uploads up to the last synced moment count as handled, as before.
+            config['seen'] = {owner: config.get('synced_stamp', '') for owner in latest}
+        seen, merged_from, acked = config['seen'], config.setdefault('merged', {}), config.setdefault('acked', {})
         pulled, merged, pushed, skipped = {}, False, False, None
-        if newest and NAME.fullmatch(newest)[1] != machine and stamp(newest) > config.get('synced_stamp', ''):
-            # Another machine uploaded after this one last synced: merge its changes here, keep this machine's own.
-            handle, path = tempfile.mkstemp(suffix='.zip')
+        # Every other machine's newest upload not handled yet, oldest first; checking only the newest upload overall
+        # missed one that landed just before this machine's own upload.
+        for newest in sorted((name for owner, name in latest.items() if stamp(name) > seen.get(owner, '')), key=stamp):
+            owner = NAME.fullmatch(newest)[1]
+            handle, path = tempfile.mkstemp(suffix='.zip'); os.close(handle)
+            handle, base_db = tempfile.mkstemp(suffix='.db'); os.close(handle)
             local = build_backup({})
             try:
-                with open(handle, 'wb') as stream:
-                    stream.write(dav(config, 'GET', newest))
+                Path(path).write_bytes(dav(config, 'GET', newest))
+                base, ack = common_base(config, machine, path, files, Path(base_db))
                 keep_local_copy()
-                pulled, pushed = merge_remote(path, local)
-                merged = True
+                taken, sent = merge_remote(path, local, base)
+                for label, count in taken.items():
+                    pulled[label] = pulled.get(label, 0) + count
+                pushed, merged = pushed or sent, True
+                merged_from[owner] = stamp(newest)
+                if ack:
+                    acked[owner] = ack
             except OutdatedUpload:
-                skipped = NAME.fullmatch(newest)[1]
+                skipped = owner
                 logger.warning('Skipped %s: uploaded by an older MyBI', newest)
             finally:
-                Path(path).unlink(missing_ok=True); Path(local).unlink(missing_ok=True)
-            config['synced_stamp'] = stamp(newest)
+                for value in (path, base_db, local):
+                    Path(value).unlink(missing_ok=True)
+            seen[owner] = stamp(newest)
         path = build_backup({})
         try:
             digest = content_hash(path)
             # After a merge: upload when this machine holds changes the cloud lacks; otherwise when content here changed.
             uploaded = pushed if merged else digest != config.get('synced_hash')
             if uploaded:
+                with zipfile.ZipFile(path, 'a') as archive:
+                    archive.writestr(SYNC_STATE, json.dumps({'machine': machine, 'merged': merged_from}))
                 moment = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
                 name = f'MyBI-{machine}-{moment}.zip'
                 dav(config, 'PUT', name, Path(path).read_bytes(), {'Content-Type': 'application/zip'})
@@ -366,9 +410,11 @@ def sync() -> dict:
             save_base(path)
         finally:
             Path(path).unlink(missing_ok=True)
+        # Old uploads go, except those another machine last merged: they are the common base for its next upload.
         own = sorted(name for name in files if NAME.fullmatch(name)[1] == machine)
         for name in own[:-KEEP]:
-            dav(config, 'DELETE', name)
+            if stamp(name) not in acked.values():
+                dav(config, 'DELETE', name)
         machines = {NAME.fullmatch(name)[1] for name in files} - {machine}
         result = {'pulled': pulled or None, 'uploaded': uploaded, 'machines': len(machines), 'skipped': skipped}
         config.update(last_sync_at=datetime.now(timezone.utc).isoformat(), last_error=None, last_result=result)
@@ -423,7 +469,7 @@ def save_settings(body: SyncSettings):
         raise HTTPException(422, '请先填写同步地址、账号和密码')
     config = read_config()
     if body.url != config.get('url') or body.username != config.get('username'):
-        for key in ('imported', 'uploaded_hash', 'synced_stamp', 'synced_hash'):
+        for key in ('imported', 'uploaded_hash', 'synced_stamp', 'synced_hash', 'seen', 'merged', 'acked'):
             config.pop(key, None)  # another account starts over
         BASE.unlink(missing_ok=True)
     config.update(url=url, username=body.username.strip(), enabled=body.enabled)

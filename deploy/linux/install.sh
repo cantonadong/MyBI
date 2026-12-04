@@ -23,14 +23,14 @@ mv "$APP/libmyquery_core.so.tmp" "$APP/libmyquery_core.so"  # rename, not overwr
 if [ ! -f "$ROOT/.env" ]; then
   cat > "$ROOT/.env" <<EOF
 PORT=8000
-MYBI_ADMIN_USER=admin
-MYBI_ADMIN_PASSWORD=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
+MYBI_COMPANY_CIDR=192.168.10.0/24
 MYBI_SCHEDULER=true
 MYBI_CLOUD_SYNC=false
 EOF
   chmod 600 "$ROOT/.env"
-  echo "Created $ROOT/.env (login: admin / see MYBI_ADMIN_PASSWORD)"
+  echo "Created $ROOT/.env"
 fi
 # The company server has no cloud sync (personal machines only); older .env files get the switch too.
 grep -q '^MYBI_CLOUD_SYNC=' "$ROOT/.env" || echo 'MYBI_CLOUD_SYNC=false' >> "$ROOT/.env"
+grep -q '^MYBI_COMPANY_CIDR=' "$ROOT/.env" || echo 'MYBI_COMPANY_CIDR=192.168.10.0/24' >> "$ROOT/.env"
 echo "== Done. Start with: bash $APP/deploy/linux/start.sh"

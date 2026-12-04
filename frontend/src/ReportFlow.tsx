@@ -96,7 +96,8 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
   const nodeName = (node: string) => byId.get(node)?.name ?? datasets.find(source => source.id === node)?.name ?? node;
   const runBody = () => json({ serial: [...serial] });
   const runAll = () => act('run', async () => { askNotificationPermission(); await api(`${base}/run`, runBody()); setNow(Date.now()); await load(); });
-  const runDataset = (datasetId: string) => act(datasetId, async () => { askNotificationPermission(); setFlow(await api(`${base}/datasets/${datasetId}/run`, runBody())); setNow(Date.now()); });
+  // single: only this node; upstream: its upstream tasks first; downstream: then every task and dataset after it.
+  const runNode = (node: string, scope: 'single' | 'upstream' | 'downstream') => act(node, async () => { askNotificationPermission(); setFlow(await api(`${base}/nodes/${node}/run`, json({ serial: [...serial], scope }))); setNow(Date.now()); });
   const stop = () => act('stop', async () => { if (!await confirmAction(t('确定终止本报表的定时任务？'))) return; await api(`${base}/stop`, json({})); await load(); onMessage(t('已终止')); });
   const submit = () => act('save', async () => {
     const value = form!;
@@ -149,6 +150,29 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
 
   const action = (icon: string, label: string, onClick: () => void, disabled: boolean, danger = false) =>
     <button className={danger ? 'report-delete' : undefined} title={label} aria-label={label} disabled={disabled} onClick={onClick}><Icon name={icon} /></button>;
+  const runAction = (node: string, task: boolean) => {
+    const disabled = locked || !reportId;
+    const menuId = 'flow-run-' + node;
+    const option = (label: string, scope: 'single' | 'upstream' | 'downstream') => <button onClick={() => void runNode(node, scope)}>{label}</button>;
+    return <>
+      <button title={busy === node ? t('执行中…') : t('运行')} aria-label={t('运行')} disabled={disabled}
+        {...{ popovertarget: menuId }} onClick={event => {
+          const menu = document.getElementById(menuId);
+          if (!menu) return;
+          event.preventDefault();
+          if (!menu.togglePopover()) return;
+          const button = event.currentTarget.getBoundingClientRect();
+          const { width, height } = menu.getBoundingClientRect();
+          menu.style.left = Math.max(8, Math.min(button.left, window.innerWidth - width - 8)) + 'px';
+          menu.style.top = Math.max(8, Math.min(button.top - height - 6, window.innerHeight - height - 8)) + 'px';
+        }}><Icon name="run" /></button>
+      {!disabled && <div id={menuId} className="flow-run-menu" role="group" aria-label={t('运行选项')} {...{ popover: 'auto' }}>
+        {option(task ? t('仅运行此任务') : t('仅刷新此数据集'), 'single')}
+        {kids(node).length > 0 && option(task ? t('运行前置任务及此任务') : t('运行前置任务及此数据集'), 'upstream')}
+        {task && option(t('运行此任务及后续任务'), 'downstream')}
+      </div>}
+    </>;
+  };
   const modeAction = (node: string) => kids(node).length > 1 && action(serial.has(node) ? 'serial' : 'parallel', serial.has(node) ? t('上游串行执行，点击改为并行') : t('上游并行执行，点击改为串行'), () => toggleSerial(node), locked);
   const card = (title: string, state: RunState, actions: ReactNode, badge?: ReactNode) => <div className={`flow-card${state.running ? ' running' : ''}`}>
     <div className="flow-card-head"><strong title={title}>{title}</strong>{badge}</div>
@@ -158,6 +182,7 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
   </div>;
   const taskCard = (task: FlowTask, node: string) => card(task.name, task, <>
     {action('edit', t('编辑'), () => open({ kind: 'edit', node, id: task.id, name: task.name, connection_id: task.connection_id, sql: task.sql }), locked)}
+    {runAction(task.id, true)}
     {action('add-sibling', t('添加同级'), () => open({ kind: 'create', node }), locked)}
     {action('add-upstream', t('添加上级'), () => open({ kind: 'create', node: task.id }), locked)}
     {action('link-upstream', t('关联上级'), () => open({ kind: 'upstreams', node: task.id, picks: kids(task.id).map(item => item.id) }), locked)}
@@ -167,7 +192,7 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
   </>, task.targets.length > 1 ? <span className="dataset-label" title={t('同时用于：{0}', task.targets.map(nodeName).join('、'))}>{t('共用 {0}', task.targets.length)}</span> : undefined);
   const datasetCard = (source: FlowDataset) => card(source.name, flow.datasets[source.id] || {}, <>
     {action('edit', t('编辑'), () => onEdit(source.id), locked)}
-    {action('run', busy === source.id ? t('执行中…') : t('重跑'), () => void runDataset(source.id), locked || !reportId)}
+    {runAction(source.id, false)}
     {action('add-upstream', t('添加上游'), () => open({ kind: 'create', node: source.id }), locked || !reportId)}
     {action('link-upstream', t('关联上级'), () => open({ kind: 'upstreams', node: source.id, picks: kids(source.id).map(item => item.id) }), locked || !reportId)}
     {modeAction(source.id)}

@@ -252,11 +252,13 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
     option.xAxis.axisLabel = { formatter: (value: number) => formatted(value, dimension) };
     option.yAxis.axisLabel = { formatter: (value: number) => formatted(value, primary) };
   }
-  if (c.type === 'heatmap') option.yAxis.axisLabel = { formatter: (value: unknown) => category(value, c.secondDimension || '') };
+  const narrow = size.width < 720;
+  if (c.type === 'heatmap') option.yAxis.axisLabel = { hideOverlap: narrow, formatter: (value: unknown) => category(value, c.secondDimension || '') };
   if (option.visualMap && c.palette) option.visualMap.inRange = { color: ['#f1f5f9', chartColors(c)[0]] };
   if (option.visualMap) option.visualMap.formatter = (value: number) => metricValue(value, primary);
   if (c.type === 'histogram') option.xAxis.axisLabel = { formatter: (value: unknown) => String(value).includes('–') ? String(value).split('–').map(part => formatted(Number(part), primary)).join('–') : formatted(Number(value), primary) };
-  if (categoryAxis?.type === 'category') categoryAxis.axisLabel = { ...categoryAxis.axisLabel, hideOverlap: !c.axisLabelDensity || c.axisLabelDensity === 'auto', rotate: c.axisLabelRotate && !c.horizontal ? 45 : 0, interval: !c.axisLabelDensity || c.axisLabelDensity === 'auto' ? 'auto' : c.axisLabelDensity === 'all' ? 0 : Number(c.axisLabelDensity) };
+  const autoDensity = narrow || !c.axisLabelDensity || c.axisLabelDensity === 'auto';
+  if (categoryAxis?.type === 'category') categoryAxis.axisLabel = { ...categoryAxis.axisLabel, hideOverlap: autoDensity, rotate: c.axisLabelRotate && !c.horizontal ? 45 : 0, interval: autoDensity ? 'auto' : c.axisLabelDensity === 'all' ? 0 : Number(c.axisLabelDensity) };
   if (c.axisLabelRotate && option.grid) option.grid.bottom = Math.max(Number(option.grid.bottom) || 55, 95);
   let groupLabelSeries: any;
   if (axisGroups && groupSpans.length && categoryAxis?.type === 'category' && option.grid) {
@@ -272,7 +274,9 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
       renderItem: (params: any, api: any) => {
         const span = groupSpans[params.dataIndex], grid = params.coordSys;
         const first = api.coord([0, 0])[0], step = categoryAxis.data.length > 1 ? api.coord([1, 0])[0] - first : grid.width;
-        return { type: 'text', style: { x: first + (span.from + span.to) / 2 * step, y: grid.y + grid.height + labelOffset, text: span.label, fill: '#1f2937', fontSize: 12, fontWeight: 700, align: 'center', verticalAlign: 'middle' } };
+        return { type: 'text', style: { x: first + (span.from + span.to) / 2 * step, y: grid.y + grid.height + labelOffset, text: span.label, fill: '#1f2937', fontSize: 12, fontWeight: 700, align: 'center', verticalAlign: 'middle',
+          ...(narrow ? { width: Math.max(0, (span.to - span.from + 1) * Math.abs(step) - 6), overflow: 'truncate' } : {}),
+        } };
       },
     };
   }

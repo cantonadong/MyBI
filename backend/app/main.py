@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from threading import Event, Thread
 import base64
 import secrets
+from ipaddress import ip_address, ip_network
 from .api.sources import router as sources_router
 from .api.scheduled_queries import router as scheduled_queries_router
 from .api.report_flow import router as report_flow_router
@@ -57,10 +58,19 @@ async def lifespan(app):
             worker.join(timeout=2)
 
 app = FastAPI(title="Data Workbench API", lifespan=lifespan)
+company_cidr = os.getenv('MYBI_COMPANY_CIDR')
+company_network = ip_network(company_cidr) if company_cidr is not None else None
 
 
 @app.middleware('http')
 async def server_auth(request: Request, call_next):
+    if company_network is not None:
+        peer = ip_address(request.client.host) if request.client else None
+        if peer is not None and (
+            peer in company_network or (peer.is_loopback and request.url.path == '/api/health')
+        ):
+            return await call_next(request)
+        return JSONResponse(status_code=403, content={'detail': 'Company network access required'})
     username, password = os.getenv('MYBI_ADMIN_USER'), os.getenv('MYBI_ADMIN_PASSWORD')
     if username or password:
         if not username or not password:

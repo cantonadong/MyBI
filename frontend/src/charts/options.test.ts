@@ -5,10 +5,14 @@ const rows = [{ region: 'A', target: 'B', amount: 10, profit: 3 }, { region: 'A'
 describe('chart adapters', () => {
   it('sets category axis density independently of data label density', () => {
     const config = { type: 'bar' as const, dimension: 'region', measure: 'amount', labels: true, labelDensity: 'all' as const, axisLabelDensity: '2' as const };
-    const option = optionFor(config, rows);
+    const wide = { width: 800, height: 300 };
+    const option = optionFor(config, rows, undefined, wide);
     expect(option.xAxis.axisLabel.interval).toBe(2);
     expect(option.series[0].label.formatter({ dataIndex: 1, value: 20 })).not.toBe('');
-    expect(optionFor({ ...config, horizontal: true, axisLabelDensity: 'all' }, rows).yAxis.axisLabel.interval).toBe(0);
+    expect(optionFor({ ...config, horizontal: true, axisLabelDensity: 'all' }, rows, undefined, wide).yAxis.axisLabel.interval).toBe(0);
+    const narrow = optionFor({ ...config, axisLabelDensity: 'all' }, rows, undefined, { width: 320, height: 300 });
+    expect(narrow.xAxis.axisLabel).toMatchObject({ interval: 'auto', hideOverlap: true });
+    expect(narrow.xAxis.data).toEqual(option.xAxis.data);
   });
   it('separates a small bar value from a ratio without moving labels in other categories', () => {
     const option = optionFor({ type: 'mixed', dimension: 'day', measure: 'users', measures: ['users', 'ratio'], metricSeries: [{ type: 'bar', axis: 'left' }, { type: 'line', axis: 'right' }], labels: true, labelDensity: 'all' }, [{ day: 'Oct 20', users: 40, ratio: .001 }]);

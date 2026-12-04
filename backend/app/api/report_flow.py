@@ -8,6 +8,7 @@ shared query slots bound how many queries run at once)."""
 import re
 from datetime import datetime, timedelta
 from threading import Event, Lock, Thread
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -28,6 +29,7 @@ class Run:
     and when each dataset refresh started."""
     def __init__(self, nodes):
         self.started = utc_now()
+        self.nodes = set(nodes)  # what this run covers; a node's upstream tasks outside it are not run
         self.waiting = set(nodes)
         self.refreshing: dict[str, datetime] = {}
         self.done: dict[str, Event] = {}
@@ -79,6 +81,19 @@ def upstream_of(children, node) -> list[str]:
             continue
         found.append(value)
         stack.extend(children.get(value, []))
+    return found
+
+
+def downstream_of(tasks, node) -> list[str]:
+    """Every task and dataset that runs (directly or indirectly) after node."""
+    targets = {item.id: list(item.targets or []) for item in tasks}
+    found, stack = [], list(targets.get(node, []))
+    while stack:
+        value = stack.pop()
+        if value in found:
+            continue
+        found.append(value)
+        stack.extend(targets.get(value, []))
     return found
 
 
@@ -271,7 +286,7 @@ def mark(task_id: str, run: Run, message: str):
 
 
 def run_upstream(node: str, children, serial: set[str], run: Run) -> bool:
-    kids = children.get(node, [])
+    kids = [kid for kid in children.get(node, []) if kid in run.nodes]
     if not kids:
         return True
     if node in serial:
@@ -326,8 +341,9 @@ def run_dataset(dataset_id: str, children, serial, run: Run, scheduled_after=Non
             last_run_at=utc_now(), duration_seconds=None, last_error='已终止' if run.stop.is_set() else '上游任务失败'))
 
 
-def start_flow(report_id: str, dataset_ids: list[str] | None = None, serial: list[str] | None = None, scheduled_after=None) -> bool:
-    """Runs the flows of the given datasets (default: all dynamic datasets of the report) in the background; False when
+def start_flow(report_id: str, dataset_ids: list[str] | None = None, serial: list[str] | None = None, scheduled_after=None, nodes: set[str] | None = None) -> bool:
+    """Runs the flows of the given datasets (default: all dynamic datasets of the report), or exactly the given nodes
+    (tasks and datasets, each after those of its upstream tasks that are among them), in the background; False when
     the report's flow is already running."""
     with SessionLocal() as session:
         report = report_or_404(session, report_id)
@@ -337,9 +353,15 @@ def start_flow(report_id: str, dataset_ids: list[str] | None = None, serial: lis
         plan = report.document.get('refreshSchedule') or {}
     serial_nodes = set(serial if serial is not None else plan.get('serial') or [])
     children = children_of(tasks)
-    nodes = set(ids)
-    for value in ids:
-        nodes.update(upstream_of(children, value))
+    if nodes is None:
+        nodes = set(ids)
+        for value in ids:
+            nodes.update(upstream_of(children, value))
+    task_ids = {item.id for item in tasks}
+    nodes = {value for value in nodes if value in task_ids or value in all_ids}
+    # The run starts from its last nodes (those feeding nothing else in it); each pulls in what runs before it.
+    feeds = {item.id: item.targets or [] for item in tasks}
+    ends = [value for value in nodes if not any(target in nodes for target in feeds.get(value, []))]
     with runs_lock:
         if report_id in runs or 'report:' + report_id in active_runs:
             return False
@@ -348,14 +370,15 @@ def start_flow(report_id: str, dataset_ids: list[str] | None = None, serial: lis
 
     def work():
         try:
-            threads = [Thread(target=run_dataset, args=(value, children, serial_nodes, run, scheduled_after), daemon=True) for value in ids]
+            threads = [Thread(target=run_dataset, args=(value, children, serial_nodes, run, scheduled_after), daemon=True) if value in all_ids
+                       else Thread(target=run_once, args=(value, children, serial_nodes, run), daemon=True) for value in ends]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join()
             # Tasks never reached (a serial group stopped early) are marked, so their status says why they did not run.
             for task_id in list(run.waiting):
-                if task_id not in ids:
+                if task_id in task_ids:
                     mark(task_id, run, '已终止' if run.stop.is_set() else '已跳过')
         finally:
             with runs_lock:
@@ -378,9 +401,24 @@ def run_report(report_id: str, body: RunRequest | None = None):
         return report_row(session.get(Dashboard, report_id), session) or flow_payload(report_id)
 
 
-@router.post('/{report_id}/datasets/{dataset_id}/run')
-def run_report_dataset(report_id: str, dataset_id: str, body: RunRequest | None = None):
-    if not start_flow(report_id, [dataset_id], body.serial if body else None):
+class NodeRunRequest(RunRequest):
+    # single: only this task or dataset; upstream: its upstream tasks first; downstream: then everything after it.
+    scope: Literal['single', 'upstream', 'downstream'] = 'upstream'
+
+
+@router.post('/{report_id}/nodes/{node_id}/run')
+def run_report_node(report_id: str, node_id: str, body: NodeRunRequest):
+    with SessionLocal() as session:
+        report = report_or_404(session, report_id)
+        tasks = report_tasks(session, report_id)
+        if node_id not in set(dynamic_ids(report.document, session)) | {item.id for item in tasks}:
+            raise HTTPException(404, '定时任务不存在')
+    nodes = {node_id}
+    if body.scope == 'upstream':
+        nodes.update(upstream_of(children_of(tasks), node_id))
+    elif body.scope == 'downstream':
+        nodes.update(downstream_of(tasks, node_id))
+    if not start_flow(report_id, serial=body.serial, nodes=nodes):
         raise HTTPException(409, '定时任务正在执行，请稍后再试')
     return flow_payload(report_id)
 
