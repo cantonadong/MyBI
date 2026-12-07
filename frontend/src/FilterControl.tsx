@@ -13,6 +13,8 @@ function yesterday() {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 const filterOptions = new Map<string, unknown[]>();
+// Open filter lists (multi-select and cascade) close when a press or the focus lands outside them.
+for (const type of ['pointerdown', 'focusin'] as const) document.addEventListener(type, event => document.querySelectorAll<HTMLDetailsElement>('details.filter-multiselect[open]').forEach(details => { if (!details.contains(event.target as Node)) details.open = false; }), true);
 
 // Sort order of one level's values under the filter's sort setting; null keeps the data order.
 function choiceOrder(label: (value: Value) => string, sort: ChartConfig['filterSort'], orderText: string, locale: string) {
