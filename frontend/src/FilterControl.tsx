@@ -113,7 +113,8 @@ export function FilterControl({ tile, dataset, global, onChange, onContentSize, 
       const text = (value: string | null | undefined) => context.measureText(value || '').width;
       const own = getComputedStyle(element);
       // Narrowest width of one level: its field name, or its control sized to the longest value plus the control's own
-      // text inset (select: 8px each side + border + arrow; tile buttons: 9px each side + border, 5px apart).
+      // text inset (select: 8px each side + border + arrow; multi-select list rows: checkbox, gap, row and list insets
+      // and a scrollbar; tile buttons: 9px each side + border, 5px apart).
       // The field name sits to the left of the control (8px apart), so it adds to the width.
       const levelWidth = (level: Element) => {
         const name = level.querySelector(':scope>span');
@@ -124,7 +125,7 @@ export function FilterControl({ tile, dataset, global, onChange, onContentSize, 
         const select = level.querySelector('select');
         if (select) width = Math.max(width, 40 + Math.max(0, ...Array.from(select.options).map(option => text(option.text))));
         const multi = level.querySelector('.filter-multiselect');
-        if (multi) width = Math.max(width, 40 + Math.max(0, ...Array.from(multi.querySelectorAll('summary,.filter-multiselect-options span')).map(node => text(node.textContent))));
+        if (multi) width = Math.max(width, 40 + text(multi.querySelector('summary')?.textContent), 60 + Math.max(0, ...Array.from(multi.querySelectorAll('.filter-multiselect-options span')).map(node => text(node.textContent))));
         const tiles = level.querySelector('.filter-tiles');
         if (tiles) width = Math.max(width, Array.from(tiles.children).reduce((sum, button, index) => sum + text(button.textContent) + 20 + (index ? 5 : 0), 0));
         const inline = level.querySelector('.filter-date-range,.filter-relative-controls');

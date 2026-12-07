@@ -134,9 +134,24 @@ export const MIN_CHART_ROWS = 6, MIN_FILTER_ROWS = 1, FILTER_DEFAULT_ROWS = 4;
 // 24 columns (documents saved with 12 columns double x / w on open; same pixel layout). Charts and filters are at
 // least 1/4 of the canvas wide; a row holds at most 4 side-by-side components.
 export const GRID_COLUMNS = 24, MIN_CHART_COLS = 6, MIN_FILTER_COLS = 6, MAX_ROW_ITEMS = 4;
-// Every component (filter or chart) is at least 1/4 of the canvas wide.
+// Charts are at least 1/4 of the canvas wide. Filters align to a 12-column canvas grid: their width is a whole number
+// of twelfths (2/12, 3/12, 4/12 …), at least 2/12, and a row holds at most 6 filters.
 export const minWidth = (columns = GRID_COLUMNS) => Math.ceil(columns / 4);
-export const minCols = (_tile: Tile, columns = GRID_COLUMNS) => minWidth(columns);
+export const FILTER_GRID = 12, MAX_ROW_FILTERS = 6;
+export const filterStep = (columns = GRID_COLUMNS) => Math.max(1, Math.round(columns / FILTER_GRID));
+export const isFilterTile = (tile: Tile) => tile.config.type === 'filter';
+export const minCols = (tile: Tile, columns = GRID_COLUMNS) => isFilterTile(tile) ? 2 * filterStep(columns) : minWidth(columns);
+export const maxRowItems = (tile: Tile) => isFilterTile(tile) ? MAX_ROW_FILTERS : MAX_ROW_ITEMS;
+// A filter width on the 12-column grid: the nearest twelfths (down when `down`), within [2/12, maxWidth].
+export function snapFilterWidth(width: number, maxWidth: number, columns = GRID_COLUMNS, down = false) {
+  const step = filterStep(columns), snapped = (down ? Math.floor(width / step) : Math.round(width / step)) * step;
+  return Math.min(Math.floor(maxWidth / step) * step, Math.max(2 * step, snapped));
+}
+// The fewest twelfths of the canvas whose cell (n columns minus the 8px gap) holds `width` pixels of filter content.
+export function fitFilterColumns(width: number, canvasWidth: number, columns = GRID_COLUMNS) {
+  const step = filterStep(columns), cell = (canvasWidth + 8) / columns;
+  return Math.min(columns, Math.max(2 * step, Math.ceil((width + 8) / (cell * step)) * step));
+}
 export function normalizeDocument(doc: Document): Document {
   let next = doc;
   if (doc.datasetFolders?.length) {
@@ -153,11 +168,11 @@ export function normalizeDocument(doc: Document): Document {
   }
   if (next.rowScale !== 2) next = { ...next, rowScale: 2, charts: (next.charts || []).map(chart => ({ ...chart, y: chart.y * 2, h: chart.h * 2 })), ...(next.grid ? { grid: { ...next.grid, rows: next.grid.rows * 2 } } : {}) };
   if (next.colScale !== 2) next = { ...next, colScale: 2, charts: next.charts.map(chart => ({ ...chart, x: chart.x * 2, w: chart.w * 2 })), ...(next.grid ? { grid: { ...next.grid, columns: next.grid.columns * 2 } } : {}) };
-  // Components saved narrower than 1/4 widen to it; anything they now overlap moves down (per tab, reading order).
-  const columns = gridFor(next).columns, min = minWidth(columns);
-  if (next.charts.some(chart => chart.w < min)) {
+  // Components saved narrower than their minimum widen to it; anything they now overlap moves down (per tab, reading order).
+  const columns = gridFor(next).columns;
+  if (next.charts.some(chart => chart.w < minCols(chart, columns))) {
     const tabOf = (chart: Tile) => chart.tabId || next.tabs?.[0]?.id || '';
-    const widened = next.charts.map(chart => chart.w < min ? { ...chart, w: min, x: Math.max(0, Math.min(chart.x, columns - min)) } : chart);
+    const widened = next.charts.map(chart => { const min = minCols(chart, columns); return chart.w < min ? { ...chart, w: min, x: Math.max(0, Math.min(chart.x, columns - min)) } : chart; });
     const positions = new Map([...new Set(widened.map(tabOf))].flatMap(tab => pushGridTiles(widened.filter(chart => tabOf(chart) === tab), []).map(chart => [chart.id, chart] as const)));
     next = { ...next, charts: widened.map(chart => positions.get(chart.id) || chart) };
   }
@@ -198,7 +213,7 @@ export function findGridSpace(charts: Tile[], w: number, h: number, grid: Canvas
 export function insertGridTile(charts: Tile[], movingId: string, targetId: string, side: InsertSide, columns: number, snapWidth: (width: number, maxWidth: number) => number): Tile[] | null {
   const moving = charts.find(chart => chart.id === movingId), target = charts.find(chart => chart.id === targetId);
   if (!moving || !target || moving === target) return null;
-  const isFilter = (tile: Tile) => tile.config.type === 'filter';
+  const isFilter = isFilterTile;
   const others = charts.filter(chart => chart.id !== moving.id);
   // A "row" is the tiles sharing the target's top edge.
   const row = others.filter(chart => chart.y === target.y).sort((a, b) => a.x - b.x);
@@ -207,23 +222,23 @@ export function insertGridTile(charts: Tile[], movingId: string, targetId: strin
     // that point down moves down by the dragged tile's height. The moved tile keeps its snapped width.
     const y = side === 'top' ? target.y : Math.max(...row.map(chart => chart.y + chart.h));
     const rest = withRefill(others, refillOriginRow(charts, moving, new Set())).map(chart => chart.y >= y ? { ...chart, y: chart.y + moving.h } : chart);
-    const placed = { ...moving, y, x: 0, w: snapWidth(moving.w, columns) };
+    const placed = { ...moving, y, x: 0, w: isFilter(moving) ? moving.w : snapWidth(moving.w, columns) };
     return pushGridTiles([...rest, placed], [placed]); // also clears tall legacy tiles that span the insertion line
   }
   // Left / right: join the target's row next to the target. Filters and charts never share a row. Chart rows keep the
   // widths users sized (1/4, 1/3, 1/2 …) when the row still has at least 1/4 free, the dragged chart taking up to that
   // space; otherwise they split the full width equally (1:1, 1:1:1, 1:1:1:1, at most 4). Filter rows keep each
-  // filter's own width and height, left to right.
-  if (isFilter(moving) !== isFilter(target) || row.some(chart => isFilter(chart) !== isFilter(moving)) || row.length >= MAX_ROW_ITEMS) return null;
+  // filter's own width and height, left to right (at most 6; the dragged one shrinks to the room left, in twelfths).
+  if (isFilter(moving) !== isFilter(target) || row.some(chart => isFilter(chart) !== isFilter(moving)) || row.length >= maxRowItems(moving)) return null;
   const order = [...row];
   order.splice(order.indexOf(target) + (side === 'right' ? 1 : 0), 0, moving);
   const height = Math.max(...row.map(chart => chart.h));
   let placed: Tile[];
   if (isFilter(moving)) {
     const room = columns - row.reduce((sum, chart) => sum + chart.w, 0);
-    if (room < minWidth(columns)) return null;
+    if (room < minCols(moving, columns)) return null;
     let x = 0;
-    placed = order.map(chart => { const w = chart.id === moving.id ? snapWidth(Math.min(chart.w, room), room) : chart.w; const next = { ...chart, x, w, y: target.y }; x += w; return next; });
+    placed = order.map(chart => { const w = chart.id === moving.id ? snapFilterWidth(Math.min(chart.w, room), room, columns, true) : chart.w; const next = { ...chart, x, w, y: target.y }; x += w; return next; });
   } else {
     if (Math.floor(columns / order.length) < minWidth(columns)) return null;
     const room = columns - row.reduce((sum, chart) => sum + chart.w, 0);
@@ -239,10 +254,10 @@ export function insertGridTile(charts: Tile[], movingId: string, targetId: strin
 export function placeInRowGap(charts: Tile[], movingId: string, rowY: number, column: number, columns: number, snapWidth: (width: number, maxWidth: number) => number, preferredX?: number): Tile[] | null {
   const moving = charts.find(chart => chart.id === movingId);
   if (!moving) return null;
-  const isFilter = (tile: Tile) => tile.config.type === 'filter';
+  const isFilter = isFilterTile;
   const row = charts.filter(chart => chart.id !== movingId && chart.y === rowY);
   const sameRow = moving.y === rowY;
-  if (!sameRow && (!row.length || row.length >= MAX_ROW_ITEMS || row.some(chart => isFilter(chart) !== isFilter(moving)))) return null;
+  if (!sameRow && (!row.length || row.length >= maxRowItems(moving) || row.some(chart => isFilter(chart) !== isFilter(moving)))) return null;
   const h = sameRow || isFilter(moving) ? moving.h : Math.max(...row.map(chart => chart.h));
   // Everything (other than the dragged tile) overlapping the band the tile would occupy blocks columns.
   const blocking = charts.filter(chart => chart.id !== movingId && chart.y < rowY + h && chart.y + chart.h > rowY).sort((a, b) => a.x - b.x);
@@ -252,7 +267,7 @@ export function placeInRowGap(charts: Tile[], movingId: string, rowY: number, co
     left = Math.max(left, chart.x + chart.w);
   }
   if (!gap || gap[1] - gap[0] < moving.w) return null;
-  const w = sameRow ? moving.w : snapWidth(moving.w, gap[1] - gap[0]);
+  const w = sameRow || isFilter(moving) ? moving.w : snapWidth(moving.w, gap[1] - gap[0]);
   const x = Math.max(gap[0], Math.min(preferredX ?? column - Math.floor(w / 2), gap[1] - w));
   if (sameRow && x === moving.x) return null;
   return pushGridTiles(withRefill(charts, sameRow ? [] : refillOriginRow(charts, moving, new Set())), [{ ...moving, w, h, y: rowY, x }]);

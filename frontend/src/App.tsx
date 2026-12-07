@@ -13,7 +13,7 @@ import 'react-resizable/css/styles.css';
 import { ChartView } from './charts/ChartView';
 import { formatBaseline } from './fieldDisplay';
 import { baselineAxisCharts, chartRegistry, ChartConfig, ChartType } from './charts/registry';
-import { api, tabTitle, publicReportAccess, offlineExport, portalId, fieldTypeIssues, controlFilters, filterMatchesChart, followedFilterIds, nextFilterTitle, nextMetricConfig, normalizeDocument, closeVacatedRows, arrangeAfterChange, minCols, ROW_HEIGHT, ROW_GAP, ROW_UNIT, MIN_CHART_ROWS, MIN_FILTER_ROWS, minWidth, FILTER_DEFAULT_ROWS, chartTitle, chartSort, Dataset, Document, SavedReport, Filter, json, Tile, gridFor, findGridSpace, insertGridTile, moveGridTile, liftIntoFreedRows, pushGridTiles, placeInRowGap, InsertSide } from './dashboard';
+import { api, tabTitle, publicReportAccess, offlineExport, portalId, fieldTypeIssues, controlFilters, filterMatchesChart, followedFilterIds, nextFilterTitle, nextMetricConfig, normalizeDocument, closeVacatedRows, arrangeAfterChange, minCols, snapFilterWidth, fitFilterColumns, ROW_HEIGHT, ROW_GAP, ROW_UNIT, MIN_CHART_ROWS, MIN_FILTER_ROWS, minWidth, FILTER_DEFAULT_ROWS, chartTitle, chartSort, Dataset, Document, SavedReport, Filter, json, Tile, gridFor, findGridSpace, insertGridTile, moveGridTile, liftIntoFreedRows, pushGridTiles, placeInRowGap, InsertSide } from './dashboard';
 import { AnnotationImport, AnnotationRole } from './AnnotationImport';
 import type { Annotation, AnnotationFields, ExportPayload } from './dashboard';
 import { FieldBindings } from './FieldBindings';
@@ -666,7 +666,9 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     const outerEdge = neighbors.reduceRight((edge, chart) => Math.min(edge, wall(chart)) - chart.w, grid.columns);
     const limit = Math.max(old.w, Math.min(outerEdge, wall(old)) - fixed);
     const requested = Math.min(item.w, limit);
-    const snapped = snapWidth(requested, limit);
+    // Filters snap to twelfths of the canvas; charts to the guide divisions.
+    const filter = tabCharts.find(chart => chart.id === item.i)?.config.type === 'filter';
+    const snapped = filter ? snapFilterWidth(requested, limit, grid.columns) : snapWidth(requested, limit);
     item.w = requested === limit || (requested > old.w && snapped <= old.w) ? requested : snapped;
     item.x = fromLeft ? grid.columns - fixed - item.w : fixed;
     let edge = fixed + item.w;
@@ -693,8 +695,8 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     const canvasWidth = canvasRef.current?.clientWidth;
     if (!canvasWidth) return;
     // Every filter takes the fewest rows that fit its controls under the current settings; auto-sized filters also take
-    // the narrowest width (at least 1/4 of the canvas), manually resized ones keep their width.
-    const fitted = Math.min(grid.columns, Math.max(minWidth(grid.columns), Math.ceil((width + 8) / ((canvasWidth + 8) / grid.columns))));
+    // the fewest twelfths of the canvas that show their longest value in full, manually resized ones keep their width.
+    const fitted = fitFilterColumns(width, canvasWidth, grid.columns);
     const currentChart = current.current.doc.charts.find(chart => chart.id === chartId);
     // The card keeps the normal row gaps around it: h rows give a cell of h * ROW_UNIT - ROW_GAP pixels.
     const h = height > 0 ? Math.max(MIN_FILTER_ROWS, Math.ceil((height + ROW_GAP - 2) / ROW_UNIT)) : FILTER_DEFAULT_ROWS;
@@ -1055,7 +1057,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     const source = datasets.find(item => item.id === sourceId && !item.baseline_values) || (dataset && !dataset.baseline_values ? dataset : undefined) || reportDatasets.find(item => !item.baseline_values && !Object.keys(item.annotation_fields || {}).length);
     if (!source) { setEditingSource(false); setEditingField(''); setEditingDataset(null); setShowImport(true); return; }
     const newId = crypto.randomUUID();
-    const w = type === 'filter' ? Math.min(grid.columns, Math.max(minWidth(grid.columns), Math.ceil(188 / (((canvasRef.current?.clientWidth || 720) + 8) / grid.columns)))) : grid.columns, h = type === 'filter' ? FILTER_DEFAULT_ROWS : Math.min(10, grid.rows), position = type === 'filter' ? { x: tile ? Math.min(tile.x, grid.columns - w) : 0, y: tile ? tile.y + tile.h : Math.max(0, ...tabCharts.map(chart => chart.y + chart.h)) } : findGridSpace(tabCharts, w, h, grid) || { x: 0, y: Math.max(0, ...tabCharts.map(chart => chart.y + chart.h)) };
+    const w = type === 'filter' ? fitFilterColumns(240, canvasRef.current?.clientWidth || 720, grid.columns) : grid.columns, h = type === 'filter' ? FILTER_DEFAULT_ROWS : Math.min(10, grid.rows), position = type === 'filter' ? { x: tile ? Math.min(tile.x, grid.columns - w) : 0, y: tile ? tile.y + tile.h : Math.max(0, ...tabCharts.map(chart => chart.y + chart.h)) } : findGridSpace(tabCharts, w, h, grid) || { x: 0, y: Math.max(0, ...tabCharts.map(chart => chart.y + chart.h)) };
     const added: Tile = { id: newId, datasetId: source.id, config: { type, ...(type === 'filter' ? { filterStyle: 'dropdown' as const, filterAutoWidth: true, filterFields: source.schema.filter(field => ['string', 'date'].includes(field.type)).slice(0, 2).map(field => field.name) } : {}), title: type === 'filter' ? nextFilterTitle(tabCharts) : chartRegistry.find(c => c.id === type)?.label, dimension: source.schema.find(f => ['string', 'date'].includes(f.type))?.name, measure: source.schema.find(f => ['number', 'integer'].includes(f.type))?.name, ...(type === 'candlestick' ? { measures: source.schema.filter(f => ['number', 'integer'].includes(f.type)).slice(0, 4).map(f => f.name) } : {}), aggregation: 'sum', color: '#5969f4', legend: true }, filters: [], filterMode: 'global', ...position, w, h };
     change({ ...doc, charts: type === 'filter' ? pushGridTiles([...tabCharts, added], [added]) : [...tabCharts, added] }); setSelected(newId);
   };
