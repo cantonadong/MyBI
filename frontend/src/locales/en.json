@@ -50,18 +50,13 @@
   "留空则自动命名为“前置任务n”": "Leave blank to name it \"前置任务n\" automatically",
   "未分组": "Not in a folder",
   "重跑": "Rerun",
-  "运行选项": "Run options",
-  "仅运行此任务": "Run this task only",
-  "仅刷新此数据集": "Refresh this dataset only",
-  "运行前置任务及此任务": "Run upstream tasks, then this task",
-  "运行前置任务及此数据集": "Run upstream tasks, then this dataset",
   "运行此任务及后续任务": "Run this task and everything after it",
   "添加上游": "Add upstream",
   "添加同级": "Add sibling",
   "添加上级": "Add upstream",
   "搜索任务和数据集": "Search tasks and datasets",
   "返回": "Back",
-  "上游串行执行，点击改为并行":"Upstream tasks run in sequence. Click to run them in parallel",
+  "上游串行执行，点击改为并行": "Upstream tasks run in sequence. Click to run them in parallel",
   "上游并行执行，点击改为串行": "Upstream tasks run in parallel. Click to run them in sequence",
   "等待中": "Waiting",
   "报表中暂无动态数据集": "This report has no dynamic datasets",
@@ -1009,5 +1004,7 @@
   "上次耗时：{0}": "Last duration: {0}",
   "导出 SQL": "Export SQL",
   "SQL 已导出": "SQL exported",
-  "报表中没有动态数据集，没有可导出的 SQL": "This report has no dynamic datasets, so there is no SQL to export"
+  "报表中没有动态数据集，没有可导出的 SQL": "This report has no dynamic datasets, so there is no SQL to export",
+  "刷新此数据集": "Refresh this dataset",
+  "该节点正在执行或等待执行": "This node is running or waiting to run"
 }

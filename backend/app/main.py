@@ -65,12 +65,12 @@ company_network = ip_network(company_cidr) if company_cidr is not None else None
 @app.middleware('http')
 async def server_auth(request: Request, call_next):
     if company_network is not None:
+        # Company server: only its network; published pages are open there (PublishedViewGate), the rest needs the password.
         peer = ip_address(request.client.host) if request.client else None
-        if peer is not None and (
-            peer in company_network or (peer.is_loopback and request.url.path == '/api/health')
-        ):
+        if peer is not None and peer.is_loopback and request.url.path == '/api/health':
             return await call_next(request)
-        return JSONResponse(status_code=403, content={'detail': 'Company network access required'})
+        if peer is None or peer not in company_network:
+            return JSONResponse(status_code=403, content={'detail': 'Company network access required'})
     username, password = os.getenv('MYBI_ADMIN_USER'), os.getenv('MYBI_ADMIN_PASSWORD')
     if username or password:
         if not username or not password:
@@ -85,6 +85,29 @@ async def server_auth(request: Request, call_next):
         if not valid:
             return JSONResponse(status_code=401, content={'detail': 'Authentication required'}, headers={'WWW-Authenticate': 'Basic realm="MyBI", charset="UTF-8"'})
     return await call_next(request)
+# Published view pages (/view/<id>), their read-only data and the page assets are what the read-only public service
+# serves; on the company server, a request for them without credentials goes there, so end users open published
+# reports without a password. Anything else (and any request carrying credentials) goes through server_auth.
+PUBLISHED_VIEW_PATHS = ('/view/', '/api/public/', '/assets/', '/import-icons/')
+PUBLISHED_VIEW_FILES = {'/favicon.png', '/favicon.svg', '/dialogue_bubble.svg'}
+
+
+class PublishedViewGate:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if company_network is not None and scope['type'] == 'http' and scope.get('method') in {'GET', 'HEAD', 'POST'}:
+            path = scope['path']
+            credentials = any(key == b'authorization' for key, _ in scope.get('headers', []))
+            client = scope.get('client')
+            peer = ip_address(client[0]) if client else None
+            if not credentials and peer is not None and peer in company_network and (path.startswith(PUBLISHED_VIEW_PATHS) or path in PUBLISHED_VIEW_FILES):
+                return await public_access.public_app(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(PublishedViewGate)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],

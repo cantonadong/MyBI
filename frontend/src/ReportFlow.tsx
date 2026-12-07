@@ -19,9 +19,9 @@ import './connections-settings.css';
 // `serial`. The relation area shows one report tab at a time (the published page's tab strip).
 //
 // Layout: one column per level (datasets on the right, each task one column left of the furthest-left node it feeds),
-// each task drawn once, next to the first node using it; nodes sit level with what they feed, so single links are
-// straight lines. A task feeding several nodes in view runs along two rails (in and out) spanning those nodes, and
-// stays in view while scrolling (CSS sticky), so its links never come apart.
+// each task drawn once, next to the first node using it; each node is top-aligned with its first upstream task, so that
+// link is a straight line. A task feeding several nodes in view sits level with the first and links through two rails (in and
+// out) spanning those nodes; it looks like every other card.
 export type ReportFlowSchedule = { enabled: boolean; time: string; timezone: string; serial?: string[] };
 export type FlowDataset = { id: string; name: string; folder?: string; folderId?: string };
 // The window's rows (editor and scheduled-tasks list alike): the report's dynamic datasets, tab by tab in tab order
@@ -39,7 +39,8 @@ export function flowDatasetsOf(tabs: ReportTab[], folders: { id: string; dataset
 }
 type RunState = { last_run_at?: string | null; duration_seconds?: number | null; last_error?: string | null; running?: boolean; started_at?: string | null; waiting?: boolean };
 type FlowTask = RunState & { id: string; name: string; connection_id: string; sql: string; targets: string[]; position: number };
-type Flow = { tasks: FlowTask[]; datasets: Record<string, RunState>; running: boolean };
+// run_nodes: the tasks and datasets the runs in progress cover.
+type Flow = { tasks: FlowTask[]; datasets: Record<string, RunState>; running: boolean; run_nodes?: string[] };
 // Inline editor, drawn where it acts:
 //   create: a new upstream task of `node`, placed in the column left of it; edit: replaces the task's card;
 //   upstreams (关联上级): existing tasks linked before `node`; targets (关联下级): the nodes task `id` runs before.
@@ -50,6 +51,14 @@ type PickGroup = { id: string; name: string; rows: PickRow[] };
 const CARD = { w: 236, h: 112 }, EDIT_FORM = { w: 300, h: 300 }, PICK_FORM = { w: 300, h: 340 };
 const GAP_X = 52, GAP_Y = 14, ROW_GAP = 22, STUB = 14, CHROME = 54;
 const NEW = 'form:new', NO_TAB = '__none__';
+
+// The live 耗时 changes every second, which keeps a native tooltip from ever appearing; hovering it shows the previous
+// run's duration in place instead.
+export function Duration({ live, last, plain = false }: { live: string; last?: string; plain?: boolean }) {
+  const [hover, setHover] = useState(false);
+  const Tag = plain ? 'span' : 'b';
+  return <Tag className="flow-card-duration" onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>{hover && last ? last : live}</Tag>;
+}
 
 export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChange, onEdit, onRefreshed, onMessage, onClose }: {
   reportId: string;
@@ -69,6 +78,8 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
   const [now, setNow] = useState(Date.now());
   // Tab progress shows from the first run seen while this window is open until it closes (so a finished run stays).
   const [showProgress, setShowProgress] = useState(false);
+  // Nodes of the latest run (kept after it ends): only the tabs holding one of them show progress.
+  const [runNodes, setRunNodes] = useState<string[]>([]);
   // Tabs of the relation area: report tabs holding dynamic datasets, then datasets in no tab.
   const folderOf = (source: FlowDataset) => source.folderId || NO_TAB;
   const folders: ReportTab[] = [...new Map(datasets.map(source => [folderOf(source), source.folder || t('未分组')])).entries()].map(([id, name]) => ({ id, name }));
@@ -82,9 +93,11 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
   const running = flow.running || flow.tasks.some(task => task.running) || Object.values(flow.datasets).some(state => state.running);
   // While anything runs, tick the elapsed time and poll; when the run ends, the editor reloads the refreshed datasets.
   useEffect(() => {
-    if (running) { wasRunning.current = true; setShowProgress(true); const tick = window.setInterval(() => setNow(Date.now()), 1000), poll = window.setInterval(() => void load(), 1500); return () => { window.clearInterval(tick); window.clearInterval(poll); }; }
+    if (running) { wasRunning.current = true; setShowProgress(true); setRunNodes(flow.run_nodes || []); const tick = window.setInterval(() => setNow(Date.now()), 1000), poll = window.setInterval(() => void load(), 1500); return () => { window.clearInterval(tick); window.clearInterval(poll); }; }
     if (wasRunning.current) { wasRunning.current = false; onRefreshed(datasets.map(source => source.id)); }
   }, [running]);
+  // A rerun started during a run adds its nodes to the run's.
+  useEffect(() => { const value = flow.run_nodes; if (value?.length) setRunNodes(previous => [...new Set([...previous, ...value])]); }, [flow]);
   const act = async (key: string, work: () => Promise<void>) => {
     setBusy(key); setError('');
     try { await work(); } catch (error) { setError((error as Error).message); } finally { setBusy(''); }
@@ -96,8 +109,8 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
   const nodeName = (node: string) => byId.get(node)?.name ?? datasets.find(source => source.id === node)?.name ?? node;
   const runBody = () => json({ serial: [...serial] });
   const runAll = () => act('run', async () => { askNotificationPermission(); await api(`${base}/run`, runBody()); setNow(Date.now()); await load(); });
-  // single: only this node; upstream: its upstream tasks first; downstream: then every task and dataset after it.
-  const runNode = (node: string, scope: 'single' | 'upstream' | 'downstream') => act(node, async () => { askNotificationPermission(); setFlow(await api(`${base}/nodes/${node}/run`, json({ serial: [...serial], scope }))); setNow(Date.now()); });
+  // A task runs with every task and dataset after it, in order; a dataset (nothing runs after it) refreshes alone.
+  const runNode = (node: string, task: boolean) => act(node, async () => { askNotificationPermission(); setFlow(await api(`${base}/nodes/${node}/run`, json({ serial: [...serial], scope: task ? 'downstream' : 'single' }))); setNow(Date.now()); });
   const stop = () => act('stop', async () => { if (!await confirmAction(t('确定终止本报表的定时任务？'))) return; await api(`${base}/stop`, json({})); await load(); onMessage(t('已终止')); });
   const submit = () => act('save', async () => {
     const value = form!;
@@ -150,39 +163,22 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
 
   const action = (icon: string, label: string, onClick: () => void, disabled: boolean, danger = false) =>
     <button className={danger ? 'report-delete' : undefined} title={label} aria-label={label} disabled={disabled} onClick={onClick}><Icon name={icon} /></button>;
-  const runAction = (node: string, task: boolean) => {
-    const disabled = locked || !reportId;
-    const menuId = 'flow-run-' + node;
-    const option = (label: string, scope: 'single' | 'upstream' | 'downstream') => <button onClick={() => void runNode(node, scope)}>{label}</button>;
-    return <>
-      <button title={busy === node ? t('执行中…') : t('运行')} aria-label={t('运行')} disabled={disabled}
-        {...{ popovertarget: menuId }} onClick={event => {
-          const menu = document.getElementById(menuId);
-          if (!menu) return;
-          event.preventDefault();
-          if (!menu.togglePopover()) return;
-          const button = event.currentTarget.getBoundingClientRect();
-          const { width, height } = menu.getBoundingClientRect();
-          menu.style.left = Math.max(8, Math.min(button.left, window.innerWidth - width - 8)) + 'px';
-          menu.style.top = Math.max(8, Math.min(button.top - height - 6, window.innerHeight - height - 8)) + 'px';
-        }}><Icon name="run" /></button>
-      {!disabled && <div id={menuId} className="flow-run-menu" role="group" aria-label={t('运行选项')} {...{ popover: 'auto' }}>
-        {option(task ? t('仅运行此任务') : t('仅刷新此数据集'), 'single')}
-        {kids(node).length > 0 && option(task ? t('运行前置任务及此任务') : t('运行前置任务及此数据集'), 'upstream')}
-        {task && option(t('运行此任务及后续任务'), 'downstream')}
-      </div>}
-    </>;
+  // While a run is in progress, a node it has already finished with a failure may be rerun without waiting for the rest.
+  const runAction = (node: string, task: boolean, state: RunState) => {
+    const retry = !state.running && !state.waiting && !!state.last_error;
+    const label = busy === node ? t('执行中…') : task ? t('运行此任务及后续任务') : t('刷新此数据集');
+    return <button title={label} aria-label={label} disabled={!!busy || !!form || !reportId || (running && !retry)} onClick={() => void runNode(node, task)}><Icon name="run" /></button>;
   };
   const modeAction = (node: string) => kids(node).length > 1 && action(serial.has(node) ? 'serial' : 'parallel', serial.has(node) ? t('上游串行执行，点击改为并行') : t('上游并行执行，点击改为串行'), () => toggleSerial(node), locked);
   const card = (title: string, state: RunState, actions: ReactNode, badge?: ReactNode) => <div className={`flow-card${state.running ? ' running' : ''}`}>
     <div className="flow-card-head"><strong title={title}>{title}</strong>{badge}</div>
     <div className="flow-card-line"><span>{t('上次执行')}</span><b title={state.last_run_at ? formatUpdatedAt(state.last_run_at) : undefined}>{state.last_run_at ? formatUpdatedAt(state.last_run_at) : '—'}</b></div>
-    <div className="flow-card-line flow-card-split"><span className="flow-card-pair"><span>{t('查询耗时')}</span><b className="flow-card-duration" title={lastDuration(state)}>{elapsed(state)}</b></span><span className="flow-card-pair"><span>{t('状态')}</span><RunStatus state={state} onMessage={onMessage} /></span></div>
+    <div className="flow-card-line flow-card-split"><span className="flow-card-pair"><span>{t('查询耗时')}</span><Duration live={elapsed(state)} last={lastDuration(state)} /></span><span className="flow-card-pair"><span>{t('状态')}</span><RunStatus state={state} onMessage={onMessage} /></span></div>
     <div className="flow-card-actions">{actions}</div>
   </div>;
   const taskCard = (task: FlowTask, node: string) => card(task.name, task, <>
     {action('edit', t('编辑'), () => open({ kind: 'edit', node, id: task.id, name: task.name, connection_id: task.connection_id, sql: task.sql }), locked)}
-    {runAction(task.id, true)}
+    {runAction(task.id, true, task)}
     {action('add-sibling', t('添加同级'), () => open({ kind: 'create', node }), locked)}
     {action('add-upstream', t('添加上级'), () => open({ kind: 'create', node: task.id }), locked)}
     {action('link-upstream', t('关联上级'), () => open({ kind: 'upstreams', node: task.id, picks: kids(task.id).map(item => item.id) }), locked)}
@@ -192,7 +188,7 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
   </>, task.targets.length > 1 ? <span className="dataset-label" title={t('同时用于：{0}', task.targets.map(nodeName).join('、'))}>{t('共用 {0}', task.targets.length)}</span> : undefined);
   const datasetCard = (source: FlowDataset) => card(source.name, flow.datasets[source.id] || {}, <>
     {action('edit', t('编辑'), () => onEdit(source.id), locked)}
-    {runAction(source.id, false)}
+    {runAction(source.id, false, flow.datasets[source.id] || {})}
     {action('add-upstream', t('添加上游'), () => open({ kind: 'create', node: source.id }), locked || !reportId)}
     {action('link-upstream', t('关联上级'), () => open({ kind: 'upstreams', node: source.id, picks: kids(source.id).map(item => item.id) }), locked || !reportId)}
     {modeAction(source.id)}
@@ -284,13 +280,13 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
     span.set(node, value);
     return value;
   };
-  // Each node is centred on the block of its upstream tasks, so a single link stays level (a straight line).
+  // Each node is top-aligned with the block of its upstream tasks (its first upstream task shares its top), so every
+  // card of a row starts on the same line and a node's link to its first upstream task is straight.
   const top = new Map<string, number>();
   const place = (node: string, y: number) => {
-    const block = spanOf(node), list = treeKids.get(node) || [];
-    top.set(node, y + (block - size(node).h) / 2);
-    let next = y + (block - (list.reduce((sum, kid) => sum + spanOf(kid), 0) + GAP_Y * Math.max(0, list.length - 1))) / 2;
-    for (const kid of list) { place(kid, next); next += spanOf(kid) + GAP_Y; }
+    top.set(node, y);
+    let next = y;
+    for (const kid of treeKids.get(node) || []) { place(kid, next); next += spanOf(kid) + GAP_Y; }
   };
   let height = 0;
   for (const source of visibleDatasets) { place(source.id, height); height += spanOf(source.id) + ROW_GAP; }
@@ -302,44 +298,40 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
   const rightOf = (node: string) => columnWidth.slice(0, levelOf(node)).reduce((sum, value) => sum + value + GAP_X, 0);
   const leftOf = (node: string) => contentWidth - rightOf(node) - size(node).w;
   const centerOf = (node: string) => top.get(node)! + size(node).h / 2;
-  // Shared tasks (several downstream nodes in view): the card slides between its first and last downstream node,
-  // stopping before the next card of its column.
-  const sticky = new Map<string, { end: number; low: number; high: number }>();
+  // Shared tasks (several downstream nodes in view) link through two rails (in and out) spanning what they connect.
+  const rails = new Map<string, { low: number; high: number }>();
   for (const node of nodes) {
     const task = byId.get(node);
     const targets = task ? task.targets.filter(inView) : [];
     if (!task || targets.length < 2 || replacing(node)) continue;
-    const start = top.get(node)!, h = size(node).h;
-    const below = nodes.filter(other => other !== node && levelOf(other) === levelOf(node) && top.get(other)! > start).map(other => top.get(other)! - GAP_Y);
-    const end = Math.max(start + h, Math.min(Math.max(...targets.map(centerOf)) + h / 2, ...below));
     const inbound = (treeKids.get(node) || []).concat(kids(node).map(item => item.id).filter(inView)).map(centerOf);
-    const centers = [...targets.map(centerOf), ...inbound, start + h / 2, end - h / 2];
-    sticky.set(node, { end, low: Math.min(...centers), high: Math.max(...centers) });
+    const centers = [...targets.map(centerOf), ...inbound, centerOf(node)];
+    rails.set(node, { low: Math.min(...centers), high: Math.max(...centers) });
   }
   // Links: straight when level, otherwise a bracket turning half-way between the columns.
   const paths: { key: string; d: string; arrow: boolean }[] = [];
   for (const node of nodes) {
     if (node === NEW) {
-      const target = form!.node, x1 = leftOf(NEW) + size(NEW).w, y1 = centerOf(NEW), into = sticky.has(target);
+      const target = form!.node, x1 = leftOf(NEW) + size(NEW).w, y1 = centerOf(NEW), into = rails.has(target);
       const x2 = leftOf(target) - (into ? STUB : 0), y2 = centerOf(target);
       paths.push({ key: NEW, d: Math.abs(y1 - y2) < 0.5 || into ? `M${x1},${y1} H${x2}` : `M${x1},${y1} H${x2 - GAP_X / 2} V${y2} H${x2}`, arrow: !into });
       continue;
     }
     const task = byId.get(node);
     if (!task) continue;
-    const x1 = leftOf(node) + size(node).w, y1 = centerOf(node), own = sticky.get(node);
+    const x1 = leftOf(node) + size(node).w, y1 = centerOf(node), own = rails.get(node);
     if (own) {
       const rail = x1 + STUB;
       paths.push({ key: node + ':out', d: `M${rail},${own.low} V${own.high}`, arrow: false });
-      for (const target of task.targets.filter(inView)) paths.push({ key: node + '>' + target, d: `M${rail},${centerOf(target)} H${leftOf(target) - (sticky.has(target) ? STUB : 0)}`, arrow: !sticky.has(target) });
+      for (const target of task.targets.filter(inView)) paths.push({ key: node + '>' + target, d: `M${rail},${centerOf(target)} H${leftOf(target) - (rails.has(target) ? STUB : 0)}`, arrow: !rails.has(target) });
       continue;
     }
     for (const target of task.targets.filter(inView)) {
-      const into = sticky.has(target), x2 = leftOf(target) - (into ? STUB : 0), y2 = centerOf(target);
+      const into = rails.has(target), x2 = leftOf(target) - (into ? STUB : 0), y2 = centerOf(target);
       paths.push({ key: node + '>' + target, d: Math.abs(y1 - y2) < 0.5 || into ? `M${x1},${y1} H${x2}` : `M${x1},${y1} H${x2 - GAP_X / 2} V${y2} H${x2}`, arrow: !into });
     }
   }
-  for (const [node, own] of sticky) {
+  for (const [node, own] of rails) {
     if (kids(node).some(item => inView(item.id))) paths.push({ key: node + ':in', d: `M${leftOf(node) - STUB},${own.low} V${own.high}`, arrow: false });
   }
   // Dialog width: the datasets plus 2 upstream levels by default, up to 3; more levels scroll sideways.
@@ -351,11 +343,9 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
 
   const nodeView = (node: string): ReactNode => {
     const content = node === NEW || replacing(node) ? editor(form!) : byId.has(node) ? taskCard(byId.get(node)!, home.get(node)!) : datasetCard(visibleDatasets.find(source => source.id === node)!);
-    const own = sticky.get(node);
-    const position = { right: rightOf(node), top: top.get(node)!, width: size(node).w };
-    if (!own) return <div key={node} className="flow-place" style={position}>{content}</div>;
-    return <div key={node} className="flow-place flow-sticky" style={{ ...position, height: own.end - top.get(node)! }}>
-      <div className="flow-sticky-card">{kids(node).some(item => inView(item.id)) && <span className="flow-stub flow-stub-in" aria-hidden="true" />}{content}<span className="flow-stub flow-stub-out" aria-hidden="true" /></div>
+    const own = rails.has(node);
+    return <div key={node} className="flow-place" style={{ right: rightOf(node), top: top.get(node)!, width: size(node).w }}>
+      {own && kids(node).some(item => inView(item.id)) && <span className="flow-stub flow-stub-in" aria-hidden="true" />}{content}{own && <span className="flow-stub flow-stub-out" aria-hidden="true" />}
     </div>;
   };
   const localTime = schedule.timezone === 'UTC' ? new Intl.DateTimeFormat(getLocale(), { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short' }).format(new Date(new Date().toISOString().slice(0, 10) + 'T' + schedule.time + ':00Z')) : '';
@@ -374,14 +364,20 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
     const end = spans[0]?.end;
     return { start, finished: running || end == null ? null : new Date(end).toISOString(), duration: end == null ? '—' : queryDuration(Math.max(0, (end - start) / 1000)) };
   })();
-  // The last finished run's total, kept while a new run is under way (hover on the running 耗时 shows it).
-  const previousTotal = useRef('');
-  if (!running && lastRun.finished) previousTotal.current = lastRun.duration;
+  // The last finished run's total, kept while a new run is under way (hover on the running 耗时 shows it); stored per
+  // report so it is known when the window opens during a run.
+  const totalKey = 'mybi:flow-last-total:' + reportId;
+  if (!running && lastRun.finished && reportId) localStorage.setItem(totalKey, lastRun.duration);
+  const previousTotal = reportId ? localStorage.getItem(totalKey) || '' : '';
   // Each tab's progress: its datasets and every task upstream of them; done = succeeded (in this run while running).
   const done = (state: RunState) => !state.running && !state.waiting && !state.last_error && !!state.last_run_at && (!running || new Date(state.last_run_at).getTime() >= lastRun.start);
+  // A partial run shows progress only on the tabs it touches, counting only its own nodes there.
   const tabProgress = (tab: ReportTab) => {
     const ids = datasets.filter(source => folderOf(source) === tab.id).map(source => source.id);
-    const states: RunState[] = [...ids.map(id => flow.datasets[id] || {}), ...[...new Set(ids.flatMap(id => [...upstreamOf(id)]))].map(id => byId.get(id)!).filter(Boolean)];
+    const covered = (id: string) => !runNodes.length || runNodes.includes(id);
+    const nodeIds = [...ids, ...new Set(ids.flatMap(id => [...upstreamOf(id)]))].filter(covered);
+    if (!nodeIds.length) return null;
+    const states: RunState[] = nodeIds.map(id => byId.get(id) || flow.datasets[id] || {});
     const finished = states.filter(done).length;
     const failed = states.find(state => !state.running && !state.waiting && state.last_error);
     const summary: RunStatusState = { running: states.some(state => state.running), waiting: states.some(state => state.waiting),
@@ -402,7 +398,7 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
         </div>
         <div className="report-flow-run">
           <span>{t('上次执行')}<b>{running ? '—' : lastRun.finished ? formatUpdatedAt(lastRun.finished) : '—'}</b></span>
-          <span>{t('耗时')}<b className="flow-card-duration" title={running && previousTotal.current ? t('上次耗时：{0}', previousTotal.current) : undefined}>{lastRun.duration}</b></span>
+          <span>{t('耗时')}<Duration live={lastRun.duration} last={running && previousTotal ? t('上次耗时：{0}', previousTotal) : undefined} /></span>
           {running
             ? <button className="report-flow-stop" disabled={busy === 'stop' || !reportId} onClick={() => void stop()}><Icon name="stop" />{t('终止')}</button>
             : <button className="primary" disabled={!!busy || !!form || !reportId || !datasets.length} onClick={() => void runAll()}><Icon name="run" />{t('运行')}</button>}
@@ -412,7 +408,7 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
       <div className="report-flow-tabs"><ReportTabs tabs={folders} activeId={folder} readOnly onSelect={switchFolder} onCreate={noop} onCopy={noop} onRename={noop} onDelete={noop} onReorder={noop} badge={showProgress && folders.length > 1 ? tabProgress : undefined} /></div>
       <div ref={body} className="report-flow-body dynamic-source">
         {!reportId && <p className="source-hint">{t('保存报表后才能添加上游任务和重跑')}</p>}
-        {datasets.length ? <div className="report-flow-canvas" style={{ width: `max(100%, ${contentWidth}px)`, height }}>
+        {datasets.length ? <div className="report-flow-canvas" style={{ width: contentWidth, height }}>
           <svg className="flow-arrows" width={contentWidth} height={height} aria-hidden="true"><defs><marker id="flow-arrow-head" viewBox="0 0 8 11" refX="8" refY="5.5" markerWidth="8" markerHeight="11" orient="auto"><path d="M0,0 L8,5.5 L0,11 z" /></marker></defs>
             {paths.map(path => <path key={path.key} d={path.d} markerEnd={path.arrow ? 'url(#flow-arrow-head)' : undefined} />)}</svg>
           {nodes.map(nodeView)}

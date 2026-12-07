@@ -12,7 +12,7 @@ import { askNotificationPermission } from './RunNotifier';
 import { defaultScheduleTime, formatUpdatedAt, localTimeZone } from './dateTime';
 import { queryDuration } from './DynamicSource';
 import { RunStatus } from './RunStatus';
-import { ReportFlow, flowDatasetsOf, type FlowDataset, type ReportFlowSchedule } from './ReportFlow';
+import { ReportFlow, flowDatasetsOf, type FlowDataset, type ReportFlowSchedule, Duration } from './ReportFlow';
 import './connections-settings.css';
 
 type Schedule = { enabled: boolean; time: string; timezone: string };
@@ -185,7 +185,7 @@ export function ScheduledQueries({ onMessage, onOpenReport }: { onMessage: (text
     <td><LinkCell ids={item.depends_on ?? []} nodes={nodes} title={t('上游')} /></td>
     <td><LinkCell ids={item.downstream ?? []} nodes={nodes} title={t('下游')} /></td>
     <td title={item.last_run_at ? formatUpdatedAt(item.last_run_at) : undefined}>{item.last_run_at ? formatUpdatedAt(item.last_run_at) : '—'}</td>
-    <td title={lastDuration(item)}>{elapsed(item)}</td>
+    <td><Duration plain live={elapsed(item)} last={lastDuration(item)} /></td>
     <td><RunStatus state={item} onMessage={onMessage} /></td>
   </>;
   return <section className="scheduled-queries dynamic-source">

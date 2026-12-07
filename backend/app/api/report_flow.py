@@ -42,7 +42,8 @@ class Run:
             self.waiting.discard(node)
 
 
-runs: dict[str, Run] = {}
+# Report id -> its runs in progress: the whole flow or part of it, plus reruns of nodes that failed meanwhile.
+runs: dict[str, list[Run]] = {}
 runs_lock = Lock()
 
 
@@ -97,11 +98,11 @@ def downstream_of(tasks, node) -> list[str]:
     return found
 
 
-def task_payload(item: ScheduledQuery, run: Run | None):
+def task_payload(item: ScheduledQuery, waiting: set[str]):
     return {'id': item.id, 'name': item.name, 'connection_id': item.config.get('connection_id'), 'sql': item.config.get('sql', ''),
             'targets': list(item.targets or []), 'position': item.position, 'last_run_at': utc_iso(item.last_run_at), 'duration_seconds': item.duration_seconds,
             'row_count': item.row_count, 'last_error': item.last_error, 'running': item.lease_token is not None,
-            'started_at': utc_iso(item.run_started_at) if item.lease_token else None, 'waiting': bool(run and item.id in run.waiting)}
+            'started_at': utc_iso(item.run_started_at) if item.lease_token else None, 'waiting': item.id in waiting}
 
 
 def flow_payload(report_id: str):
@@ -109,16 +110,21 @@ def flow_payload(report_id: str):
         report = report_or_404(session, report_id)
         ids = dynamic_ids(report.document, session)
         sources = {item.dataset_id: item for item in session.scalars(select(DynamicSource).where(DynamicSource.dataset_id.in_(ids)))} if ids else {}
-        run = runs.get(report_id)
+        with runs_lock:
+            report_runs = list(runs.get(report_id, []))
+        waiting = set().union(*(run.waiting for run in report_runs))
+        refreshing = {key: value for run in report_runs for key, value in run.refreshing.items()}
         datasets = {}
         for dataset_id, source in sources.items():
             # Same rules as the scheduled-tasks page: last time = when the refresh finished.
             finished = source.last_run_at + timedelta(seconds=source.duration_seconds or 0) if source.last_run_at else None
-            started = run.refreshing.get(dataset_id) if run else None
+            started = refreshing.get(dataset_id)
             datasets[dataset_id] = {'last_run_at': utc_iso(finished), 'duration_seconds': source.duration_seconds, 'last_error': source.last_error,
                                     'running': source.lease_token is not None, 'started_at': utc_iso(started) if source.lease_token and started else None,
-                                    'waiting': bool(run and dataset_id in run.waiting)}
-        return {'tasks': [task_payload(item, run) for item in report_tasks(session, report_id)], 'datasets': datasets, 'running': run is not None}
+                                    'waiting': dataset_id in waiting}
+        # run_nodes: what the runs in progress cover, so the dialog shows progress only on the tabs they touch.
+        return {'tasks': [task_payload(item, waiting) for item in report_tasks(session, report_id)], 'datasets': datasets, 'running': bool(report_runs),
+                'run_nodes': sorted(set().union(*(run.nodes for run in report_runs)))}
 
 
 @router.get('/{report_id}/flow')
@@ -341,10 +347,10 @@ def run_dataset(dataset_id: str, children, serial, run: Run, scheduled_after=Non
             last_run_at=utc_now(), duration_seconds=None, last_error='已终止' if run.stop.is_set() else '上游任务失败'))
 
 
-def start_flow(report_id: str, dataset_ids: list[str] | None = None, serial: list[str] | None = None, scheduled_after=None, nodes: set[str] | None = None) -> bool:
+def start_flow(report_id: str, dataset_ids: list[str] | None = None, serial: list[str] | None = None, scheduled_after=None, nodes: set[str] | None = None, overlap: bool = False) -> bool:
     """Runs the flows of the given datasets (default: all dynamic datasets of the report), or exactly the given nodes
     (tasks and datasets, each after those of its upstream tasks that are among them), in the background; False when
-    the report's flow is already running."""
+    the report's flow is already running, unless overlap (a rerun of nodes no run in progress still covers)."""
     with SessionLocal() as session:
         report = report_or_404(session, report_id)
         all_ids = dynamic_ids(report.document, session)
@@ -363,10 +369,11 @@ def start_flow(report_id: str, dataset_ids: list[str] | None = None, serial: lis
     feeds = {item.id: item.targets or [] for item in tasks}
     ends = [value for value in nodes if not any(target in nodes for target in feeds.get(value, []))]
     with runs_lock:
-        if report_id in runs or 'report:' + report_id in active_runs:
+        if not overlap and (report_id in runs or 'report:' + report_id in active_runs):
             return False
-        run = runs[report_id] = Run(nodes)
-        active_runs['report:' + report_id] = run.started
+        run = Run(nodes)
+        runs.setdefault(report_id, []).append(run)
+        active_runs.setdefault('report:' + report_id, run.started)
 
     def work():
         try:
@@ -382,8 +389,10 @@ def start_flow(report_id: str, dataset_ids: list[str] | None = None, serial: lis
                     mark(task_id, run, '已终止' if run.stop.is_set() else '已跳过')
         finally:
             with runs_lock:
-                runs.pop(report_id, None)
-                active_runs.pop('report:' + report_id, None)
+                runs[report_id].remove(run)
+                if not runs[report_id]:
+                    runs.pop(report_id, None)
+                    active_runs.pop('report:' + report_id, None)
     Thread(target=work, daemon=True, name=f'report-flow-{report_id}').start()
     return True
 
@@ -411,14 +420,25 @@ def run_report_node(report_id: str, node_id: str, body: NodeRunRequest):
     with SessionLocal() as session:
         report = report_or_404(session, report_id)
         tasks = report_tasks(session, report_id)
-        if node_id not in set(dynamic_ids(report.document, session)) | {item.id for item in tasks}:
+        ids = dynamic_ids(report.document, session)
+        if node_id not in set(ids) | {item.id for item in tasks}:
             raise HTTPException(404, '定时任务不存在')
+        leased = {item.id for item in tasks if item.lease_token} | (set(session.scalars(
+            select(DynamicSource.dataset_id).where(DynamicSource.dataset_id.in_(ids), DynamicSource.lease_token.is_not(None)))) if ids else set())
     nodes = {node_id}
     if body.scope == 'upstream':
         nodes.update(upstream_of(children_of(tasks), node_id))
     elif body.scope == 'downstream':
         nodes.update(downstream_of(tasks, node_id))
-    if not start_flow(report_id, serial=body.serial, nodes=nodes):
+    # While a run is in progress, a node it has finished (e.g. failed) may run again: what it still runs or waits for is left out.
+    with runs_lock:
+        report_runs = list(runs.get(report_id, []))
+    if report_runs:
+        busy = leased | set().union(*(run.waiting for run in report_runs))
+        if node_id in busy:
+            raise HTTPException(409, '该节点正在执行或等待执行')
+        nodes -= busy
+    if not start_flow(report_id, serial=body.serial, nodes=nodes, overlap=bool(report_runs)):
         raise HTTPException(409, '定时任务正在执行，请稍后再试')
     return flow_payload(report_id)
 
@@ -430,15 +450,16 @@ def stop_report(report_id: str):
         report = report_or_404(session, report_id)
         ids = report_dataset_ids(report.document)
         running = [item.id for item in report_tasks(session, report_id) if item.lease_token]
-    run = runs.get(report_id)
-    if run:
+    with runs_lock:
+        report_runs = list(runs.get(report_id, []))
+    for run in report_runs:
         run.stop.set()
     for task_id in running:
         try:
             stop_query(task_id)
         except HTTPException:
             pass  # finished meanwhile
-    if not cancel_refreshes(ids) and not run and not running:
+    if not cancel_refreshes(ids) and not report_runs and not running:
         raise HTTPException(409, '定时任务未在执行')
     with SessionLocal.begin() as session:
         return report_row(session.get(Dashboard, report_id), session) or flow_payload(report_id)
