@@ -1006,5 +1006,8 @@
   "SQL 已导出": "SQL exported",
   "报表中没有动态数据集，没有可导出的 SQL": "This report has no dynamic datasets, so there is no SQL to export",
   "刷新此数据集": "Refresh this dataset",
-  "该节点正在执行或等待执行": "This node is running or waiting to run"
+  "该节点正在执行或等待执行": "This node is running or waiting to run",
+  "搜索": "Search",
+  "收起": "Collapse",
+  "展开": "Expand"
 }

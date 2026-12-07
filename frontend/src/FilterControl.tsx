@@ -1,6 +1,7 @@
 import { Fragment, ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, Dataset, Filter, Tile } from './dashboard';
 import { ChartConfig } from './charts/registry';
+import { Icon } from './Icon';
 import { formatChartField as formatField, parseCategoryOrder, titleCase } from './fieldDisplay';
 import { t, translate, useChartLanguage } from './i18n';
 
@@ -80,6 +81,7 @@ type CascadeNode = { key: string; path: Value[]; children: CascadeNode[] };
 function CascadeChoices({ dataset, fields, filters, selected, multiple, required, sort, orderText, locale, onChange }: { dataset: Dataset; fields: string[]; filters: Filter[]; selected: Record<string, Value[]>; multiple: boolean; required: boolean; sort: ChartConfig['filterSort']; orderText: string; locale: 'en' | 'zh-CN'; onChange: (values: Record<string, Value[]>, automatic?: boolean) => void }) {
   const t = (text: string, ...values: unknown[]) => translate(locale, text, values);
   const [rows, setRows] = useState<Value[][]>([]), [error, setError] = useState(''), [loading, setLoading] = useState(false);
+  const [search, setSearch] = useState(''), [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const loadedQuery = useRef('');
   const query = JSON.stringify({ snapshot_id: dataset.snapshot_id, fields, filters, distinct: true, chart_type: 'filter', limit: 10000 });
   const cacheKey = [dataset.id, dataset.version || '', query].join('|');
@@ -131,18 +133,36 @@ function CascadeChoices({ dataset, fields, filters, selected, multiple, required
     if (required && !loading && loadedQuery.current === query && !chosen.length && leaves.length) update.current([leaves[0]], true);
   }, [required, loading, query, chosen.length, leaves.length]);
   const summary = [...new Set(chosen.map(path => label(fields.length - 1, path[fields.length - 1])))].join(', ');
-  const render = (list: CascadeNode[], depth: number): ReactNode => list.map(node => {
+  // Search: a row shows when it, an ancestor or a descendant matches; parents of a match open by themselves.
+  const term = search.trim().toLocaleLowerCase(locale);
+  const hits = new Map<string, boolean>();
+  const hit = (node: CascadeNode): boolean => {
+    let found = hits.get(node.key);
+    if (found === undefined) { found = node.children.map(hit).some(Boolean) || label(node.path.length - 1, node.path[node.path.length - 1]).toLocaleLowerCase(locale).includes(term); hits.set(node.key, found); }
+    return found;
+  };
+  // Collapsed rows stay rendered (hidden) so the measured width does not change as groups open and close.
+  const render = (list: CascadeNode[], depth: number, hidden: boolean, matched: boolean): ReactNode => list.map(node => {
     const mine = leavesOf(node), count = mine.filter(isSelected).length, leaf = !node.children.length;
+    const own = !term || matched || hit(node), inner = !!term && node.children.some(hit);
+    const open = inner || (expanded[node.key] ?? count > 0);
+    const flip = () => setExpanded(state => ({ ...state, [node.key]: !open }));
     return <Fragment key={node.key}>
-      <label style={{ paddingLeft: 5 + depth * 18 }}>{(multiple || leaf) && <input type="checkbox" disabled={loading} checked={count === mine.length} ref={input => { if (input) input.indeterminate = count > 0 && count < mine.length; }} onChange={() => toggle(node)} />}<span>{label(depth, node.path[depth])}</span></label>
-      {render(node.children, depth + 1)}
+      <label hidden={hidden || !own} style={{ paddingLeft: 5 + depth * 18 }}>
+        {fields.length > 1 && (leaf ? <span className="filter-tree-toggle" aria-hidden="true" /> : <span className="filter-tree-toggle" role="button" tabIndex={0} aria-expanded={open} aria-label={t(open ? '收起' : '展开')}
+          onClick={event => { event.preventDefault(); flip(); }} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); flip(); } }}><Icon name="chevron-right" size={14} /></span>)}
+        {(multiple || leaf) && <input type="checkbox" disabled={loading} checked={count === mine.length} ref={input => { if (input) input.indeterminate = count > 0 && count < mine.length; }} onChange={() => toggle(node)} />}<span>{label(depth, node.path[depth])}</span></label>
+      {render(node.children, depth + 1, hidden || !own || !open, matched || (!!term && label(depth, node.path[depth]).toLocaleLowerCase(locale).includes(term)))}
     </Fragment>;
   });
   return <div className="filter-choices">
     {error && <p role="alert">{error}</p>}
-    <details className="filter-multiselect" onToggle={event => { if (loading) event.currentTarget.open = false; }}>
+    <details className="filter-multiselect" onToggle={event => { if (loading) event.currentTarget.open = false; if (!event.currentTarget.open) setSearch(''); }}>
       <summary aria-disabled={loading} onClick={event => { if (loading) event.preventDefault(); }}>{loading ? t('加载中…') : summary || t('请选择')}</summary>
-      <div className="filter-multiselect-options">{render(roots, 0)}</div>
+      <div className="filter-multiselect-options filter-cascade-options">
+        {nodes.size > 10 && <input type="search" className="filter-cascade-search" aria-label={t('搜索')} placeholder={t('搜索')} value={search} onChange={event => setSearch(event.target.value)} />}
+        {render(roots, 0, false, false)}
+      </div>
     </details>
     {rows.length >= 10000 && <small>{t('最多显示 10000 个不同值')}</small>}
   </div>;
@@ -208,7 +228,7 @@ export function FilterControl({ tile, dataset, global, onChange, onContentSize, 
         if (select) width = Math.max(width, 40 + Math.max(0, ...Array.from(select.options).map(option => text(option.text))));
         const multi = level.querySelector('.filter-multiselect');
         // Cascade rows are indented by their depth (inline left padding beyond the 5px row inset).
-        if (multi) width = Math.max(width, 40 + text(multi.querySelector('summary')?.textContent), 60 + Math.max(0, ...Array.from(multi.querySelectorAll<HTMLElement>('.filter-multiselect-options>label')).map(row => text(row.querySelector('span')?.textContent) + (parseFloat(row.style.paddingLeft) || 5) - 5)));
+        if (multi) width = Math.max(width, 40 + text(multi.querySelector('summary')?.textContent), 60 + Math.max(0, ...Array.from(multi.querySelectorAll<HTMLElement>('.filter-multiselect-options>label')).map(row => text(row.querySelector('span:last-child')?.textContent) + (parseFloat(row.style.paddingLeft) || 5) - 5 + (row.querySelector('.filter-tree-toggle') ? 21 : 0))));
         const tiles = level.querySelector('.filter-tiles');
         if (tiles) width = Math.max(width, Array.from(tiles.children).reduce((sum, button, index) => sum + text(button.textContent) + 20 + (index ? 5 : 0), 0));
         const inline = level.querySelector('.filter-date-range,.filter-relative-controls');
