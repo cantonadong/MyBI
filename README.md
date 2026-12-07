@@ -92,7 +92,7 @@ Run `./scripts/build.ps1 -LlvmBin <LLVM-MinGW-bin>` from a PowerShell developmen
 
 The manager starts Python directly and keeps stdout/stderr in `data/logs`, without a shell. It verifies the project path and Python process before stopping a service. The optional developer script `scripts/build-selfsigned.ps1` builds the same Rust manager and signs a local copy; it does not add the certificate to a trust store. Rebuilding or self-signing does not establish publisher trust or guarantee acceptance by endpoint security.
 
-After pulling updates on another computer, rerun `npm.cmd --prefix frontend ci` and `./scripts/build.ps1` to refresh both the web build and `MyBI.exe`. Commit `frontend/package-lock.json` and `desktop/Cargo.lock` with dependency changes. Generated executables, `frontend/dist`, runtimes, databases and imported snapshots are local files and are not synchronized by Git.
+Git carries the built app: `MyBI.exe`, `myquery_core.dll` and `frontend/dist` are committed with every change, so another computer only needs `git pull` and a restart of MyBI. The Python `runtime` folder is not in Git: take it once from a release ZIP (or keep the existing one), and refresh it only when `backend/pyproject.toml` dependencies change. Commit `frontend/package-lock.json` and `desktop/Cargo.lock` with dependency changes. Databases, imported snapshots, reports and connection settings (`data-workbench.db`, `data/`, `datasets/`, `reports/`, `.env`) are local data and are not synchronized by Git.
 
 Tests are not run by the build script. v1.8 was built and packaged without running the test suite.
 
