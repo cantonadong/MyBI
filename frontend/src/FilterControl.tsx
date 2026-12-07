@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, Dataset, Filter, Tile } from './dashboard';
 import { ChartConfig } from './charts/registry';
 import { formatChartField as formatField, parseCategoryOrder, titleCase } from './fieldDisplay';
@@ -11,7 +11,21 @@ function yesterday() {
   date.setDate(date.getDate() - 1);
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
-const filterOptions = new Map<string, Value[]>();
+const filterOptions = new Map<string, unknown[]>();
+
+// Sort order of one level's values under the filter's sort setting; null keeps the data order.
+function choiceOrder(label: (value: Value) => string, sort: ChartConfig['filterSort'], orderText: string, locale: string) {
+  if (!sort || sort === 'none') return null;
+  const ranks = parseCategoryOrder(orderText);
+  const rank = (value: Value) => ranks.get(String(value ?? 'NULL').trim()) ?? ranks.get(label(value).trim()) ?? ranks.size;
+  const collator = new Intl.Collator(locale, { numeric: true, sensitivity: 'base' });
+  return (a: Value, b: Value) => {
+    if (sort === 'custom') return rank(a) - rank(b);
+    if (a === null || b === null) return a === null ? b === null ? 0 : 1 : -1;
+    const difference = collator.compare(label(a), label(b));
+    return sort === 'desc' ? -difference : difference;
+  };
+}
 
 function FilterChoices({ dataset, field, filters, values, tiled, multiple, required, disabled, sort, orderText, onChange, displayLocale }: { displayLocale?: 'en' | 'zh-CN'; dataset: Dataset; field: string; filters: Filter[]; values: Value[]; tiled: boolean; multiple: boolean; required: boolean; disabled: boolean; sort: ChartConfig['filterSort']; orderText: string; onChange: (values: Value[], automatic?: boolean) => void }) {
   const [options, setOptions] = useState<Value[]>([]), [error, setError] = useState(''), [loading, setLoading] = useState(false);
@@ -25,7 +39,7 @@ function FilterChoices({ dataset, field, filters, values, tiled, multiple, requi
     if (disabled || !field) { setOptions([]); return; }
     // Reuse option lists when a report tab is shown again (the canvas remounts on tab switch).
     const cached = filterOptions.get(cacheKey);
-    if (cached) { loadedQuery.current = query; setOptions(cached); setError(''); setLoading(false); return; }
+    if (cached) { loadedQuery.current = query; setOptions(cached as Value[]); setError(''); setLoading(false); return; }
     let active = true;
     setLoading(true); setError('');
     api(`/datasets/${dataset.id}/view-query`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: query })
@@ -36,17 +50,8 @@ function FilterChoices({ dataset, field, filters, values, tiled, multiple, requi
   }, [dataset.id, dataset.version, field, query, disabled]);
   const label = (value: Value) => value === null ? t('（空）') : titleCase(formatField(value, dataset.field_formats?.[field], locale));
   const choices = [...new Map([...options, ...values].map(value => [JSON.stringify(value), value])).values()];
-  if (sort && sort !== 'none') {
-    const ranks = parseCategoryOrder(orderText);
-    const rank = (value: Value) => ranks.get(String(value ?? 'NULL').trim()) ?? ranks.get(label(value).trim()) ?? ranks.size;
-    const collator = new Intl.Collator(locale, { numeric: true, sensitivity: 'base' });
-    choices.sort((a, b) => {
-      if (sort === 'custom') return rank(a) - rank(b);
-      if (a === null || b === null) return a === null ? b === null ? 0 : 1 : -1;
-      const difference = collator.compare(label(a), label(b));
-      return sort === 'desc' ? -difference : difference;
-    });
-  }
+  const order = choiceOrder(label, sort, orderText, locale);
+  if (order) choices.sort(order);
   const update = useRef(onChange); update.current = onChange;
   useEffect(() => {
     if (required && !disabled && !loading && loadedQuery.current === query && !values.length && options.length) update.current([choices[0]], true);
@@ -63,6 +68,83 @@ function FilterChoices({ dataset, field, filters, values, tiled, multiple, requi
         <option value="" disabled={required}>{loading ? t('加载中…') : ''}</option>{choices.map(value => <option key={JSON.stringify(value)} value={JSON.stringify(value)}>{label(value)}</option>)}
       </select>}
     {options.length >= 10000 && <small>{t('最多显示 10000 个不同值')}</small>}
+  </div>;
+}
+
+type CascadeNode = { key: string; path: Value[]; children: CascadeNode[] };
+
+// Cascade filter: one drop-down whose list is the value tree of its fields (indented checkboxes, a parent toggles all
+// of its leaves); the closed control shows the selected leaf values. Each field keeps its own value list, as before.
+// shortcut: the selection is stored per field, so leaves picked under different parents also match their cross
+// combinations (A>x + B>y also matches A>y); store whole paths if a leaf value repeats under several parents.
+function CascadeChoices({ dataset, fields, filters, selected, multiple, required, sort, orderText, locale, onChange }: { dataset: Dataset; fields: string[]; filters: Filter[]; selected: Record<string, Value[]>; multiple: boolean; required: boolean; sort: ChartConfig['filterSort']; orderText: string; locale: 'en' | 'zh-CN'; onChange: (values: Record<string, Value[]>, automatic?: boolean) => void }) {
+  const t = (text: string, ...values: unknown[]) => translate(locale, text, values);
+  const [rows, setRows] = useState<Value[][]>([]), [error, setError] = useState(''), [loading, setLoading] = useState(false);
+  const loadedQuery = useRef('');
+  const query = JSON.stringify({ snapshot_id: dataset.snapshot_id, fields, filters, distinct: true, chart_type: 'filter', limit: 10000 });
+  const cacheKey = [dataset.id, dataset.version || '', query].join('|');
+  useEffect(() => {
+    const cached = filterOptions.get(cacheKey);
+    if (cached) { loadedQuery.current = query; setRows(cached as Value[][]); setError(''); setLoading(false); return; }
+    let active = true;
+    setLoading(true); setError('');
+    api(`/datasets/${dataset.id}/view-query`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: query })
+      .then(result => { const values = result.rows.map((row: Record<string, Value>) => fields.map(field => row[field])); filterOptions.set(cacheKey, values); if (filterOptions.size > 200) filterOptions.delete(filterOptions.keys().next().value!); if (active) { loadedQuery.current = query; setRows(values); } })
+      .catch(error => { if (active) setError(error.message); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [dataset.id, dataset.version, cacheKey]);
+  const label = (depth: number, value: Value) => value === null ? t('（空）') : titleCase(formatField(value, dataset.field_formats?.[fields[depth]], locale));
+  const roots: CascadeNode[] = [], nodes = new Map<string, CascadeNode>();
+  for (const row of rows) {
+    let siblings = roots;
+    row.forEach((_, depth) => {
+      const path = row.slice(0, depth + 1), key = JSON.stringify(path);
+      let node = nodes.get(key);
+      if (!node) { node = { key, path, children: [] }; nodes.set(key, node); siblings.push(node); }
+      siblings = node.children;
+    });
+  }
+  const arrange = (list: CascadeNode[], depth: number) => {
+    const order = choiceOrder(value => label(depth, value), sort, orderText, locale);
+    if (order) list.sort((a, b) => order(a.path[depth], b.path[depth]));
+    list.forEach(node => arrange(node.children, depth + 1));
+  };
+  arrange(roots, 0);
+  const leavesOf = (node: CascadeNode): Value[][] => node.children.length ? node.children.flatMap(leavesOf) : [node.path];
+  const leaves = roots.flatMap(leavesOf);
+  // A leaf is selected when it matches every field that has a selection (none selected: nothing is).
+  const constrained = fields.some(field => selected[field]?.length);
+  const isSelected = (path: Value[]) => constrained && fields.every((field, depth) => !selected[field]?.length || selected[field].includes(path[depth]));
+  const chosen = leaves.filter(isSelected);
+  const choose = (paths: Value[][], automatic?: boolean) => {
+    if (required && !paths.length) return;
+    onChange(Object.fromEntries(fields.map((field, depth) => [field, [...new Map(paths.map(path => [JSON.stringify(path[depth]), path[depth]])).values()]])), automatic);
+  };
+  const toggle = (node: CascadeNode) => {
+    const mine = leavesOf(node), on = mine.every(isSelected), keys = new Set(mine.map(path => JSON.stringify(path)));
+    if (!multiple) choose(on ? [] : [mine[0]]);
+    else choose(on ? chosen.filter(path => !keys.has(JSON.stringify(path))) : [...chosen, ...mine.filter(path => !isSelected(path))]);
+  };
+  const update = useRef(choose); update.current = choose;
+  useEffect(() => {
+    if (required && !loading && loadedQuery.current === query && !chosen.length && leaves.length) update.current([leaves[0]], true);
+  }, [required, loading, query, chosen.length, leaves.length]);
+  const summary = [...new Set(chosen.map(path => label(fields.length - 1, path[fields.length - 1])))].join(', ');
+  const render = (list: CascadeNode[], depth: number): ReactNode => list.map(node => {
+    const mine = leavesOf(node), count = mine.filter(isSelected).length, leaf = !node.children.length;
+    return <Fragment key={node.key}>
+      <label style={{ paddingLeft: 5 + depth * 18 }}>{(multiple || leaf) && <input type="checkbox" disabled={loading} checked={count === mine.length} ref={input => { if (input) input.indeterminate = count > 0 && count < mine.length; }} onChange={() => toggle(node)} />}<span>{label(depth, node.path[depth])}</span></label>
+      {render(node.children, depth + 1)}
+    </Fragment>;
+  });
+  return <div className="filter-choices">
+    {error && <p role="alert">{error}</p>}
+    <details className="filter-multiselect" onToggle={event => { if (loading) event.currentTarget.open = false; }}>
+      <summary aria-disabled={loading} onClick={event => { if (loading) event.preventDefault(); }}>{loading ? t('加载中…') : summary || t('请选择')}</summary>
+      <div className="filter-multiselect-options">{render(roots, 0)}</div>
+    </details>
+    {rows.length >= 10000 && <small>{t('最多显示 10000 个不同值')}</small>}
   </div>;
 }
 
@@ -125,7 +207,8 @@ export function FilterControl({ tile, dataset, global, onChange, onContentSize, 
         const select = level.querySelector('select');
         if (select) width = Math.max(width, 40 + Math.max(0, ...Array.from(select.options).map(option => text(option.text))));
         const multi = level.querySelector('.filter-multiselect');
-        if (multi) width = Math.max(width, 40 + text(multi.querySelector('summary')?.textContent), 60 + Math.max(0, ...Array.from(multi.querySelectorAll('.filter-multiselect-options span')).map(node => text(node.textContent))));
+        // Cascade rows are indented by their depth (inline left padding beyond the 5px row inset).
+        if (multi) width = Math.max(width, 40 + text(multi.querySelector('summary')?.textContent), 60 + Math.max(0, ...Array.from(multi.querySelectorAll<HTMLElement>('.filter-multiselect-options>label')).map(row => text(row.querySelector('span')?.textContent) + (parseFloat(row.style.paddingLeft) || 5) - 5)));
         const tiles = level.querySelector('.filter-tiles');
         if (tiles) width = Math.max(width, Array.from(tiles.children).reduce((sum, button, index) => sum + text(button.textContent) + 20 + (index ? 5 : 0), 0));
         const inline = level.querySelector('.filter-date-range,.filter-relative-controls');
@@ -133,9 +216,7 @@ export function FilterControl({ tile, dataset, global, onChange, onContentSize, 
         return width;
       };
       const widths = Array.from(element.querySelectorAll('.filter-level')).map(levelWidth);
-      const widest = Math.max(0, ...widths);
-      // Cascade dropdowns share one width (the widest level), side by side 8px apart.
-      const inner = style === 'cascade' ? widths.length * widest + Math.max(0, widths.length - 1) * 8 : widest;
+      const inner = Math.max(0, ...widths);
       const width = inner + parseFloat(own.paddingLeft) + parseFloat(own.paddingRight) + parseFloat(own.borderLeftWidth) + parseFloat(own.borderRightWidth);
       // Shortest height: the controls plus the box's own inset and border on every side. The editor header floats over
       // the card and open multi-select lists float over the canvas, so neither counts.
@@ -169,7 +250,8 @@ export function FilterControl({ tile, dataset, global, onChange, onContentSize, 
       <input type="date" required={c.filterRequired} aria-label={t('结束日期')} title={t('默认为昨天')} min={c.filterRange?.[0] || undefined} value={c.filterRange?.[1] || ''} onChange={event => { if (!c.filterRequired || event.target.value) onChange({ filterRange: [c.filterRange?.[0] || '', event.target.value], filterEndFixed: !!event.target.value }); }} />
     </div>{c.filterRange?.every(Boolean) && c.filterRange[0] > c.filterRange[1] && <p role="alert">{t('开始日期不能晚于结束日期')}</p>}</div>
     : style === 'date-last' ? <div className="filter-level">{fieldName(fields[0])}<div className="filter-relative-controls"><span>{t('最近')}</span><input type="number" min={1} max={10000} step={1} aria-label={t('最近数量')} value={c.filterLastCount || 1} onChange={event => { const value = event.target.valueAsNumber; if (Number.isInteger(value) && value >= 1 && value <= 10000) onChange({ filterLastCount: value }); }} /><select aria-label={t('日期单位')} value={c.filterLastUnit || 'day'} onChange={event => onChange({ filterLastUnit: event.target.value as ChartConfig['filterLastUnit'] })}>{(['day', 'week', 'month', 'quarter', 'year'] as const).map(unit => <option key={unit} value={unit}>{t({ day: '天', week: '周', month: '月', quarter: '季度', year: '年' }[unit])}</option>)}</select></div></div>
-    // Dropdowns (single and cascade) sit side by side in equal-width columns, each as narrow as its longest value allows.
+    : style === 'cascade' ? <div className="filter-level">{c.filterShowFieldName && <span>{fields.map(field => titleCase(dataset.schema.find(item => item.name === field)?.display_name || field)).join(' / ')}</span>}
+      <CascadeChoices dataset={dataset} fields={fields} filters={active} selected={selected} locale={locale} required={!!c.filterRequired} multiple={(c.filterSelection || 'single') === 'multiple'} sort={c.filterSort} orderText={c.filterOrderText || ''} onChange={(values, automatic) => onChange({ filterValues: values }, automatic)} /></div>
     : <div className={style === 'tiles' ? 'filter-levels-stack' : 'filter-levels'}>{fields.map((field, index) => <div className="filter-level" key={field}>{fieldName(field)}
       <FilterChoices displayLocale={locale} dataset={dataset} field={field} tiled={style === 'tiles'} required={!!c.filterRequired} multiple={(c.filterSelection || (style === 'tiles' ? 'multiple' : 'single')) === 'multiple'} disabled={!!c.filterRequired && fields.slice(0, index).some(parent => !selected[parent]?.length)} values={selected[field] || []} sort={c.filterSort} orderText={c.filterOrderText || ''}
         filters={[...active, ...fields.slice(0, index).flatMap(parent => selected[parent]?.length ? [{ field: parent, op: 'in', value: selected[parent] }] : [])]}
