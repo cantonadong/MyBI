@@ -86,9 +86,12 @@ async def server_auth(request: Request, call_next):
             return JSONResponse(status_code=401, content={'detail': 'Authentication required'}, headers={'WWW-Authenticate': 'Basic realm="MyBI", charset="UTF-8"'})
     return await call_next(request)
 # Published view pages (/view/<id>), their read-only data and the page assets are what the read-only public service
-# serves; on the company server, a request for them without credentials goes there, so end users open published
-# reports without a password. Anything else (and any request carrying credentials) goes through server_auth.
-PUBLISHED_VIEW_PATHS = ('/view/', '/api/public/', '/assets/', '/import-icons/')
+# serves; on the company server they go there, so end users open published reports without a password. A /view page
+# requested with credentials is the signed-in user's full page instead. The read-only data and assets always go to the
+# public service: a browser may attach cached credentials to the public page's own requests but not to the page, and
+# the full service has no /api/public routes. Anything else goes through server_auth.
+PUBLISHED_VIEW_PAGES = '/view/'
+PUBLISHED_VIEW_PATHS = ('/api/public/', '/assets/', '/import-icons/')
 PUBLISHED_VIEW_FILES = {'/favicon.png', '/favicon.svg', '/dialogue_bubble.svg'}
 
 
@@ -102,7 +105,8 @@ class PublishedViewGate:
             credentials = any(key == b'authorization' for key, _ in scope.get('headers', []))
             client = scope.get('client')
             peer = ip_address(client[0]) if client else None
-            if not credentials and peer is not None and peer in company_network and (path.startswith(PUBLISHED_VIEW_PATHS) or path in PUBLISHED_VIEW_FILES):
+            public = path.startswith(PUBLISHED_VIEW_PATHS) or path in PUBLISHED_VIEW_FILES or (path.startswith(PUBLISHED_VIEW_PAGES) and not credentials)
+            if public and peer is not None and peer in company_network:
                 return await public_access.public_app(scope, receive, send)
         await self.app(scope, receive, send)
 
