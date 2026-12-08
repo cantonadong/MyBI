@@ -10,8 +10,9 @@ describe('chart adapters', () => {
     expect(option.xAxis.axisLabel.interval).toBe(2);
     expect(option.series[0].label.formatter({ dataIndex: 1, value: 20 })).not.toBe('');
     expect(optionFor({ ...config, horizontal: true, axisLabelDensity: 'all' }, rows, undefined, wide).yAxis.axisLabel.interval).toBe(0);
-    const narrow = optionFor({ ...config, axisLabelDensity: 'all' }, rows, undefined, { width: 320, height: 300 });
+    const narrow = optionFor({ ...config, axisLabelDensity: '2' }, rows, undefined, { width: 320, height: 300 });
     expect(narrow.xAxis.axisLabel).toMatchObject({ interval: 'auto', hideOverlap: true });
+    expect(optionFor({ ...config, axisLabelDensity: 'all' }, rows, undefined, { width: 320, height: 300 }).xAxis.axisLabel).toMatchObject({ interval: 0, hideOverlap: false });
     expect(narrow.xAxis.data).toEqual(option.xAxis.data);
   });
   it('separates a small bar value from a ratio without moving labels in other categories', () => {

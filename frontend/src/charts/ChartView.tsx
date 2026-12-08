@@ -20,6 +20,7 @@ export function ChartView({ config, rows, page = 0, pageSize = 10, onPageChange,
     let chart: echarts.ECharts | undefined;
     let selected: Record<string, boolean> | undefined;
     let legendScrollIndex = 0;
+    let legendGroups: string[][] | undefined;
     let axisFullLabel: ((value: unknown) => string) | undefined;
     const context = document.createElement('canvas').getContext('2d');
     if (context) context.font = '12px sans-serif';
@@ -43,12 +44,33 @@ export function ChartView({ config, rows, page = 0, pageSize = 10, onPageChange,
       option.legend.textStyle = { ...option.legend.textStyle, ...legendFont };
       option.legend.selectorLabel = { ...legendFont, opacity: partial ? 1 : 0, backgroundColor: '#fff', borderColor: style.getPropertyValue('--ui-border').trim(), borderWidth: 1, borderRadius: 5, padding: [5, 9], lineHeight: 16 };
       option.legend.emphasis = { selectorLabel: { opacity: partial ? 1 : 0, color: style.getPropertyValue('--ui-accent').trim(), backgroundColor: style.getPropertyValue('--ui-hover').trim(), borderColor: style.getPropertyValue('--ui-accent').trim() } };
+      // Colour + shade legends: a series is hidden when its legend value or its metric is switched off.
+      legendGroups = option._legendGroups; delete option._legendGroups;
+      const combos: { name: string; group: string; metric: string }[] | undefined = option._legendCombos; delete option._legendCombos;
+      const second = option._secondLegend; delete option._secondLegend;
+      if (second) {
+        const shown = { ...selected, ...Object.fromEntries((combos || []).filter(combo => selected?.[combo.group] === false || selected?.[combo.metric] === false).map(combo => [combo.name, false])) };
+        option.legend.selected = shown;
+        option.legend = [option.legend, { ...option.legend, ...second, selector: false, selected: shown }];
+      }
       chart.setOption(option, true);
     };
     const observer = new ResizeObserver(update);
     try {
       setError(''); chart = echarts.init(ref.current); updateChart.current = update; update(); observer.observe(ref.current);
       chart.on('legendselectchanged', (event: any) => {
+        if (legendGroups) {
+          // Each legend works on its own: the first click on a fully shown legend keeps only that entry, later clicks
+          // toggle; a legend with nothing left shown comes back in full.
+          const group = legendGroups.find(names => names.includes(event.name)) || [event.name];
+          const next = { ...selected };
+          if (group.every(name => next[name] !== false)) group.forEach(name => { next[name] = name === event.name; });
+          else next[event.name] = next[event.name] === false;
+          if (!group.some(name => next[name] !== false)) group.forEach(name => { delete next[name]; });
+          selected = Object.values(next).some(value => !value) ? next : undefined;
+          update();
+          return;
+        }
         const names = Object.keys(event.selected);
         selected = Object.fromEntries(names.map(name => [name, selected ? !!event.selected[name] : name === event.name]));
         if (!Object.values(selected).some(Boolean)) selected = undefined;

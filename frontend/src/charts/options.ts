@@ -61,6 +61,7 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
     if (c.horizontal) cart.grid.top = 55;
     else cart.grid.right = 65;
   }
+  let shadeLegend: { groups: string[]; metrics: string[]; combos: { name: string; group: string; metric: string }[] } | undefined;
   if (c.legendField) {
     const field = c.legendField;
     const categories = [...new Map(rows.map(row => [JSON.stringify(row[d]), row[d]])).values()];
@@ -87,6 +88,36 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
       item._keepColor = true;
     });
     cart.xAxis = { ...cart.xAxis, data: categories.map(value => String(value ?? 'NULL')) };
+    // Two legends: legend values set the colour (first legend), metrics the shade (second legend, in metric order).
+    // The real series stay out of both legends; empty helper series carry the legend entries, and ChartView hides
+    // a real series when its legend value or its metric is switched off.
+    if (c.legendShade && templates.length > 1) {
+      const lighten = (color: string, amount: number) => {
+        const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color)?.[1];
+        if (!hex || !amount) return color;
+        const full = hex.length === 3 ? hex.replace(/./g, digit => digit + digit) : hex;
+        return '#' + [0, 2, 4].map(at => Math.round(parseInt(full.slice(at, at + 2), 16) * (1 - amount) + 255 * amount).toString(16).padStart(2, '0')).join('');
+      };
+      const amount = (index: number) => index / (templates.length - 1) * .55;
+      const groupColor = (group: unknown) => fixedColor(group) ?? colors[groups.findIndex(item => JSON.stringify(item) === JSON.stringify(group)) % colors.length];
+      const groupKey = (group: unknown) => JSON.stringify(['legend-group', group]);
+      const metricKey = (index: number) => JSON.stringify(['legend-metric', index]);
+      const combos: { name: string; group: string; metric: string }[] = [];
+      series.forEach(item => {
+        const color = lighten(groupColor(item._group), amount(item._metricIndex));
+        item.name = JSON.stringify([item._group, templates[item._metricIndex].name]);
+        delete item._legendName;
+        item.itemStyle = { ...item.itemStyle, color };
+        if (item.type === 'line') item.lineStyle = { ...item.lineStyle, color };
+        item._keepColor = true;
+        combos.push({ name: item.name, group: groupKey(item._group), metric: metricKey(item._metricIndex) });
+      });
+      const helper = (name: string, label: string, color: string) => ({ type: 'line', name, _displayName: label, _keepColor: true, data: [], silent: true, itemStyle: { color }, lineStyle: { color } });
+      const groupHelpers = groups.map(group => helper(groupKey(group), groupName(group), groupColor(group)));
+      const metricHelpers = templates.map((template, index) => helper(metricKey(index), template._displayName, lighten('#4b5563', amount(index))));
+      series.push(...groupHelpers, ...metricHelpers);
+      shadeLegend = { groups: groupHelpers.map(item => item.name), metrics: metricHelpers.map(item => item.name), combos };
+    }
   }
   if (c.type === 'mixed') {
     series.sort((a, b) => Number(a.type === 'line') - Number(b.type === 'line'));
@@ -97,7 +128,7 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
       if (item.type === 'line') item.lineStyle = { ...item.lineStyle, color };
     });
   }
-  return { ...base, ...cart, ...(c.horizontal ? { xAxis: cart.yAxis, yAxis: { ...cart.xAxis, inverse: true } } : {}), series };
+  return { ...base, ...cart, ...(c.horizontal ? { xAxis: cart.yAxis, yAxis: { ...cart.xAxis, inverse: true } } : {}), series, ...(shadeLegend ? { _shadeLegend: shadeLegend } : {}) };
 }
 
 export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map', size: { width: number; height: number; measureText?: (text: string) => number; legendReset?: boolean } ={ width: 600, height: 300 }): any {
@@ -172,6 +203,9 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
   const legendObjects = ['pie', 'funnel'].includes(c.type) ? option.series[0].data : option.series;
   option.legend.show = chartLegend(c, new Set(legendObjects.map((item: any) => item.name).filter((name: unknown) => name != null)).size);
   if (c.type === 'funnel') option.legend.data = [...new Set(legendObjects.map((stage: { name: string }) => stage.name))];
+  const shadeLegend = option._shadeLegend as { groups: string[]; metrics: string[]; combos: { name: string; group: string; metric: string }[] } | undefined;
+  delete option._shadeLegend;
+  if (shadeLegend) option.legend.data = shadeLegend.groups.map(name => ({ name, icon: 'roundRect' }));
   const verticalFunnelLegend = c.type === 'funnel' && c.legendOrient === 'vertical' && option.legend.show;
   if (verticalFunnelLegend) {
     const width = Math.min(152, Math.floor(size.width * 0.36));
@@ -257,15 +291,17 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
   if (option.visualMap && c.palette) option.visualMap.inRange = { color: ['#f1f5f9', chartColors(c)[0]] };
   if (option.visualMap) option.visualMap.formatter = (value: number) => metricValue(value, primary);
   if (c.type === 'histogram') option.xAxis.axisLabel = { formatter: (value: unknown) => String(value).includes('–') ? String(value).split('–').map(part => formatted(Number(part), primary)).join('–') : formatted(Number(value), primary) };
-  const autoDensity = narrow || !c.axisLabelDensity || c.axisLabelDensity === 'auto';
+  // "全部显示" is honored at any chart width; the other fixed densities fall back to auto on narrow charts.
+  const showAllAxisLabels = c.axisLabelDensity === 'all';
+  const autoDensity = (narrow && !showAllAxisLabels) || !c.axisLabelDensity || c.axisLabelDensity === 'auto';
   if (categoryAxis?.type === 'category') categoryAxis.axisLabel = { ...categoryAxis.axisLabel, hideOverlap: autoDensity, rotate: c.axisLabelRotate && !c.horizontal ? 45 : 0, interval: autoDensity ? 'auto' : c.axisLabelDensity === 'all' ? 0 : Number(c.axisLabelDensity) };
   if (c.axisLabelRotate && option.grid) option.grid.bottom = Math.max(Number(option.grid.bottom) || 55, 95);
-  let groupLabelSeries: any;
+  let groupLabelSeries: any, labelOffset = 30;
   if (axisGroups && groupSpans.length && categoryAxis?.type === 'category' && option.grid) {
     const groups = axisGroups;
     categoryAxis.axisLabel = { ...categoryAxis.axisLabel, formatter: (value: unknown) => groups.gaps.has(String(value)) ? '' : groups.inner.get(String(value)) ?? category(value, dimension) };
     categoryAxis.axisTick = { show: false };
-    const labelOffset = c.axisLabelRotate ? 75 : 30;
+    labelOffset = c.axisLabelRotate ? 75 : 30;
     option.grid.bottom = (Number(option.grid.bottom) || 55) + 22;
     // Added after the per-series label / tooltip setup below, which must not touch this helper series.
     groupLabelSeries = {
@@ -421,8 +457,23 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
     const longestText = Math.max(0, ...texts.map(measure));
     let limit: number;
     if (c.horizontal) {
-      limit = Math.max(40, Math.min(160, size.width * .3));
+      limit = Math.max(40, showAllAxisLabels ? size.width * .45 : Math.min(160, size.width * .3));
       option.grid.left = Math.min(limit, longestText) + 16;
+    } else if (showAllAxisLabels) {
+      // "全部显示": every category keeps its label in full. Labels wider than their slot are tilted (45°, or 90° when
+      // the slots are too tight for a tilted line) and the bottom margin grows to fit them; only labels longer
+      // than ~40% of the chart height end in "…" (full text on hover).
+      const plot = size.width - (Number(option.grid.left) || 65) - (Number(option.grid.right) || 30);
+      const slot = plot / Math.max(1, texts.length) - 6;
+      const angle = c.axisLabelRotate ? 45 : longestText <= slot ? 0 : slot < 18 ? 90 : 45;
+      const sin = Math.sin(angle * Math.PI / 180);
+      limit = angle ? Math.min(longestText, Math.max(60, size.height * .4 / sin)) : Math.max(60, slot);
+      categoryAxis.axisLabel.rotate = angle;
+      if (angle) {
+        const extent = Math.ceil(limit * sin + 14);
+        if (groupLabelSeries) labelOffset = extent + 18;
+        option.grid.bottom = Math.max(Number(option.grid.bottom) || 55, extent + 25 + (groupLabelSeries ? 22 : 0));
+      }
     } else if (c.axisLabelRotate) limit = 120;
     else {
       const plot = size.width - (Number(option.grid.left) || 65) - (Number(option.grid.right) || 30);
@@ -546,20 +597,34 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
   // legend row. Recomputed on every render, so removing the legend or widening the card restores the default bottom.
   if (option.legend?.show && option.legend.orient !== 'vertical' && option.grid) {
     const measure = (text: string) => size.measureText ? size.measureText(text) : Array.from(text).length * 7;
-    const names: string[] = [...new Set<string>(option.legend.data || legendObjects.map((item: any) => item.name).filter((name: unknown) => name != null))];
-    const itemWidths = names.map(name => 30 + measure(String(option.legend.formatter(String(name)) ?? '')));
-    const selector = size.legendReset ? measure(translate(locale, '重置')) + 20 + 10 : 0;
-    const oneRow = itemWidths.reduce((sum, width) => sum + width, 0) + 10 * Math.max(0, itemWidths.length - 1);
-    if (oneRow + selector > size.width - 10) {
+    const layoutRows = (legend: any, data: unknown[], selector: number) => {
+      const names = [...new Set<string>(data.map((item: any) => String(item && typeof item === 'object' ? item.name : item)))];
+      const itemWidths = names.map(name => 30 + measure(String(option.legend.formatter(name) ?? '')));
+      const oneRow = itemWidths.reduce((sum, width) => sum + width, 0) + 10 * Math.max(0, itemWidths.length - 1);
+      if (oneRow + selector <= size.width - 10) return 1;
       const content = Math.max(60, size.width - 34 - selector);
       let rowsUsed = 1, x = 0;
       itemWidths.forEach(width => {
         if (x > 0 && x + width > content) { rowsUsed++; x = 0; }
         x += width + 10;
       });
-      option.legend.width = content;
-      if (rowsUsed > 1) option.grid.bottom = (Number(option.grid.bottom) || 55) + (rowsUsed - 1) * 24;
+      legend.width = content;
+      return rowsUsed;
+    };
+    const selector = size.legendReset ? measure(translate(locale, '重置')) + 20 + 10 : 0;
+    const rowsUsed = layoutRows(option.legend, option.legend.data || legendObjects.map((item: any) => item.name).filter((name: unknown) => name != null), selector);
+    // A second (shade) legend sits on its own row(s) below the first and adds them to the plot bottom.
+    let extraRows = rowsUsed - 1;
+    if (shadeLegend) {
+      const second: any = { data: shadeLegend.metrics.map(name => ({ name, icon: 'roundRect' })), bottom: 0 };
+      const secondRows = layoutRows(second, second.data, 0);
+      option.legend.bottom = secondRows * 24;
+      option._secondLegend = second;
+      option._legendGroups = [shadeLegend.groups, shadeLegend.metrics];
+      option._legendCombos = shadeLegend.combos;
+      extraRows += secondRows;
     }
+    if (extraRows > 0) option.grid.bottom = (Number(option.grid.bottom) || 55) + extraRows * 24;
   }
   return option;
 }
