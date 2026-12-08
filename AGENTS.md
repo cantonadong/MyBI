@@ -16,7 +16,7 @@
 - Icons come only from Lucide (https://github.com/lucide-icons/lucide), through the `lucide-react` package mapped by name in `frontend/src/Icon.tsx` (static SVGs in `frontend/public` also use Lucide geometry). Do not draw custom icons.
 - Properties sidebar interaction: a secondary settings group is a single drill-in row (name on the left, current value and `›` on the right) that opens the group as a sub-page with a back button (`PropertyDrill`), not an inline collapsible section.
 - Keep buttons compact and sized to their labels; do not stretch them across available space. Repeated row actions must have equal widths and align.
-- Toasts last 3 seconds in total and fade out before disappearing.
+- Toasts last 3 seconds in total and fade out before disappearing. Exception: the delete toast with an undo button lasts 10 seconds, and undo works for that whole time.
 
 - Keep all interface elements visually consistent: reuse the existing palette, typography, control sizes, borders, corner radii, spacing, and hover, focus, and disabled states. This includes chart-rendered controls such as legend reset buttons.
 - All new and changed interface text must support Simplified Chinese and English through the shared localization module. The default language follows the browser; users may select Simplified Chinese or English in Settings. Do not translate user-provided data, field names, or report titles.

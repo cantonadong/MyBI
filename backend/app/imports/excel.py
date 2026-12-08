@@ -3,7 +3,7 @@ import posixpath
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
 from python_calamine import CalamineWorkbook
-from .delimited import Field, TabularPreview, default_dimension, infer_type, _value
+from .delimited import TabularPreview, default_dimension, infer_fields, _value
 
 def read_workbook(content: bytes, suffix: str, sheet_name: str | None, preview: bool, has_header: bool = True):
     with CalamineWorkbook.from_filelike(BytesIO(content)) as workbook:
@@ -38,11 +38,9 @@ def read_workbook(content: bytes, suffix: str, sheet_name: str | None, preview: 
         raise ValueError('Column names must be non-empty and unique')
     raw_rows = [list(row) + [None] * (len(headers) - len(row)) for row in (matrix[1:] if has_header else matrix)]
     rows = [[_value(value) if isinstance(value, str) else value for value in row] for row in raw_rows]
-    fields = []
-    for index, header in enumerate(headers):
-        kind = infer_type(rows[0][index], raw_rows[0][index], header)
-        fields.append(Field(header, kind))
-        if kind == 'string':
+    fields = infer_fields(headers, rows, raw_rows)
+    for index, field in enumerate(fields):
+        if field.type == 'string':
             for row_index, row in enumerate(rows):
                 if row[index] is not None: row[index] = str(raw_rows[row_index][index])
     return default_dimension(TabularPreview(headers, rows, fields, raw_rows))

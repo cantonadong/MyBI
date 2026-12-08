@@ -71,7 +71,7 @@ def test_thousands_grouping_in_tsv_csv_and_single_column():
     for text in ['name\tvalue\nA\t1,026\nB\t-1,234.50', 'name,value\nA,"1,026"\nB,"-1,234.50"']:
         preview = parse_delimited(text)
         assert preview.rows == [['A', 1026], ['B', -1234.5]]
-        assert preview.fields[1].type == 'integer'
+        assert preview.fields[1].type == 'number'
     assert parse_delimited('amount\n1,026').rows == [[1026]]
     assert parse_delimited('a,b\n1,026').rows == [[1, '026']]
 

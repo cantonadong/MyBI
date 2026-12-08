@@ -34,7 +34,7 @@ def default_dimension(preview: TabularPreview) -> TabularPreview:
 def _value(raw: str) -> object:
     if raw == "":
         return ""
-    if raw == '\\N' or raw.strip() == '[NULL]':
+    if raw.strip().upper() in {'\\N', '[NULL]', 'NULL'}:
         return None
     if raw.strip().endswith('%') and '%' not in raw.strip()[:-1]:
         number = _value(raw.strip()[:-1])
@@ -77,6 +77,22 @@ def infer_type(value: object, raw: object = None, name: str = '') -> str:
     return 'date' if isinstance(value, date) else 'string'
 
 
+def infer_fields(headers: list[str], rows: list[list[object]], raw_rows: list[list[object]]) -> list[Field]:
+    # Each column's type comes from all its values, skipping NULL / empty cells, so a NULL in the first row does not turn a measure into text.
+    fields = []
+    for index, header in enumerate(headers):
+        kinds = {infer_type(row[index], raw[index], header) for row, raw in zip(rows, raw_rows) if row[index] is not None and row[index] != ''}
+        if len(kinds) == 1:
+            kind = kinds.pop()
+        elif kinds:
+            kind = 'number' if kinds <= {'integer', 'number'} else 'string'
+        else:
+            # A column with no values follows the layout: dimensions come first, so after the first measure it is a measure too.
+            kind = 'number' if not text_field(header) and any(field.type in {'integer', 'number'} for field in fields) else 'string'
+        fields.append(Field(header, kind))
+    return fields
+
+
 def infer_formats(preview: TabularPreview) -> dict:
     formats = {}
     for index, field in enumerate(preview.fields):
@@ -109,11 +125,9 @@ def parse_delimited(text: str, delimiter: str | None = None, has_header: bool = 
         raise ValueError('No data rows')
     if any(len(row) != len(headers) for row in rows):
         raise ValueError('Row column count does not match header')
-    fields = []
-    for index, header in enumerate(headers):
-        field_type = infer_type(rows[0][index], records[0][index], header)
-        fields.append(Field(header, field_type))
-        if field_type == 'string':
+    fields = infer_fields(headers, rows, records)
+    for index, field in enumerate(fields):
+        if field.type == 'string':
             for row_index, row in enumerate(rows):
                 if row[index] is not None:
                     row[index] = records[row_index][index]

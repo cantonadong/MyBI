@@ -105,7 +105,7 @@
 
 ## 5. 反馈与交互
 
-- **Toast**：调用 `setMessage(text)` / `onMessage(text)`，统一由 `.workbench-message` 显示，3 秒内淡出（`toast-lifetime`）；不要再写新的提示条。
+- **Toast**：调用 `setMessage(text)` / `onMessage(text)`，统一由 `.workbench-message` 显示，3 秒内淡出（`toast-lifetime`）；不要再写新的提示条。例外：带“撤销”按钮的删除提示（`.delete-toast`）保留 10 秒再淡出，撤销在这 10 秒内有效。
 - **行内错误**：`<p role="alert" className="source-error">`；**说明文字**：`<p className="source-hint">`。
 - **进行中**：按钮内显示 `<span className="busy-spinner" />` + “处理中… / 查询中… / 执行中…”，同时禁用相关控件，防止重复提交。
 - **确认**：一律用 `await confirmAction(t('…'))`（`.modal.report-confirmation`，取消在左、确认为主按钮在右）；不要用 `window.confirm`。删除、覆盖、放弃未保存修改必须确认。

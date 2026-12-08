@@ -492,7 +492,7 @@
   "随机": "Random",
   "随机配色在同一组件内每 64 个颜色循环，连续 64 个不重复": "Each component cycles through 64 random colors without repetition within any 64 consecutive colors.",
   "悬停整列 / 整行显示数值": "Show values when hovering a column / row",
-  "5 秒内可恢复": "Undo within 5 seconds",
+  "10 秒内可恢复": "Undo within 10 seconds",
   "用户管理": "User management",
   "显示名": "Display name",
   "邮箱": "Email",

@@ -140,7 +140,7 @@ input,textarea,[contenteditable=true]{user-select:text;-webkit-user-select:text}
 
 .workspace-status .save-dashboard:disabled{background:#e5e7eb;color:#9ca3af;box-shadow:none;opacity:1}
 
-.workbench-message,.delete-toast{animation:toast-lifetime 3s ease both}@keyframes toast-lifetime{0%,90%{opacity:1}100%{opacity:0}}.settings-card input[type=number]{width:110px;padding:5px 8px;border:1px solid #dce3ed;border-radius:5px}
+.workbench-message{animation:toast-lifetime 3s ease both}.delete-toast{animation:toast-lifetime 10s ease both}@keyframes toast-lifetime{0%,90%{opacity:1}100%{opacity:0}}.settings-card input[type=number]{width:110px;padding:5px 8px;border:1px solid #dce3ed;border-radius:5px}
 
 :root{--ui-accent:#5264f6;--ui-text:#64728a;--ui-border:#dce3ed;--ui-hover:#eef0ff;--ui-radius:5px}
 button{font-family:inherit;font-size:12px;border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:#fff;color:var(--ui-text);transition:background-color .15s,border-color .15s,color .15s}
