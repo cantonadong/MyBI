@@ -11,6 +11,7 @@ os.environ['SNAPSHOT_ROOT'] = str(_root / 'snapshots')
 os.environ['DATASET_ROOT'] = str(_root / 'datasets')
 os.environ['REPORT_ROOT'] = str(_root / 'reports')
 os.environ['SECRET_KEY_FILE'] = str(_root / 'secret.key')
+os.environ['EXPERIMENT_ROOT'] = str(_root / 'experiments')
 os.environ['MYBI_SCHEDULER'] = 'false'
 
 @pytest.fixture(scope='session', autouse=True)

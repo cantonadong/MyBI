@@ -278,7 +278,7 @@ pub fn check(root: &Path) -> Result<()> {
         .current_dir(root)
         .args([
             "-c",
-            "import fastapi, duckdb, pyarrow, python_calamine, sqlalchemy, uvicorn",
+            "import fastapi, duckdb, pyarrow, python_calamine, sqlalchemy, uvicorn, mmh3",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()

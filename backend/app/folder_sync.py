@@ -37,6 +37,7 @@ class SnapshotFile(BaseModel):
 
 
 class DatasetFile(ResourceFile):
+    dataset_fingerprints: dict[str, str] = Field(default_factory=dict)
     current_snapshot_id: UUID
     snapshots: list[SnapshotFile] = Field(min_length=1)
     source: dict | None = None
@@ -66,7 +67,7 @@ def identity_for_file(kind, data, session):
     return resource_identity(kind, resource_id, session, fingerprint)
 
 
-def import_dataset(data, path, session):
+def import_dataset(data, path, session, datasets=None):
     from .api.datasets import DisplayUpdate
     from .dynamic import Schedule, SourceConfig
 
@@ -76,6 +77,27 @@ def import_dataset(data, path, session):
         raise ValueError('Dataset manifest filename does not match its fingerprint')
     if data.current_snapshot_id not in {snapshot.id for snapshot in data.snapshots}:
         raise ValueError('Current snapshot is missing from the manifest')
+    current = next(s for s in data.snapshots if s.id == data.current_snapshot_id)
+    spec = current.fields[-1].get('derived')
+    if spec:
+        from .api.datasets import DerivedMetric
+        DerivedMetric.model_validate({**spec, 'name': data.name})
+        mapping = {}
+        for key in (spec['a']['id'], spec['b']['id']):
+            fingerprint = data.dataset_fingerprints.get(key)
+            local = (datasets or {}).get(key, key)
+            if fingerprint:
+                local = session.scalar(select(ResourceIdentity.resource_id).where(
+                    ResourceIdentity.kind == 'dataset', ResourceIdentity.fingerprint == fingerprint))
+            source = session.get(Dataset, local) if local else None
+            if not source or not source.current_snapshot_id or local == str(data.id):
+                raise ValueError('Missing derived metric source')
+            mapping[key] = local
+        for side in ('a', 'b'):
+            spec[side]['id'] = mapping[spec[side]['id']]
+        for key in ('versions', 'snapshots'):
+            if key in spec:
+                spec[key] = {mapping.get(k, k): v for k, v in spec[key].items()}
     for snapshot in data.snapshots:
         if snapshot.file != f'snapshots/{snapshot.id}.parquet':
             raise ValueError('Invalid snapshot path')
@@ -127,7 +149,7 @@ def import_dataset(data, path, session):
     if source_config is not None:
         from .dynamic import cipher
         config = {key: value for key, value in data.source.items() if key not in {'password', 'sync_requires_connection'}}
-        same_connection = source is not None and all(source.config.get(key) == config.get(key) for key in ('connection_id', 'host', 'port', 'database', 'user', 'redshift'))
+        same_connection = source is not None and all(source.config.get(key) == config.get(key) for key in ('connection_id', 'host', 'port', 'database', 'user', 'redshift', 'tls', 'trust_server_certificate'))
         if not config.get('connection_id'):
             config['password'] = source.config.get('password') if same_connection else cipher().encrypt(b'').decode()
         if not same_connection:
@@ -231,14 +253,22 @@ def synchronize_folders():
         # Lock before reading files so an application save cannot be imported before its transaction commits.
         if session.bind.dialect.name == 'sqlite':
             session.execute(text('BEGIN IMMEDIATE'))
+        known = {}
         for kind, model in (('dataset', Dataset), ('report', Dashboard)):
-            for item in session.scalars(select(model)):
-                resource_identity(kind, item.id, session, item.id)
+            query = select(model.id, ResourceIdentity.fingerprint, ResourceIdentity.file_state).outerjoin(
+                ResourceIdentity, (ResourceIdentity.kind == kind) & (ResourceIdentity.resource_id == model.id))
+            for rid, fingerprint, state in session.execute(query).all():
+                if not fingerprint:
+                    resource_identity(kind, rid, session, rid)
+                elif state:
+                    known[kind, fingerprint] = rid, state
         datasets = {}
         # A file left behind or copied back for a resource deleted here does not bring it back.
         deleted = {item.id for item in session.scalars(select(DeletedResource).where(DeletedResource.kind.in_(('dataset', 'report'))))}
+        derived_paths = []
         for kind, paths, model in (
             ('dataset', settings.dataset_root.glob('*/*.json'), DatasetFile),
+            ('dataset', derived_paths, DatasetFile),
             ('report', settings.report_root.glob('*.json'), ReportFile),
         ):
             root = settings.dataset_root if kind == 'dataset' else settings.report_root
@@ -247,14 +277,19 @@ def synchronize_folders():
                     if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()) or path.stat().st_size > settings.max_upload_bytes:
                         raise ValueError('Invalid resource file path or size')
                     content = path.read_bytes()
+                    digest = hashlib.sha256(content).hexdigest()
+                    key = kind + '/' + path.relative_to(root).as_posix()
+                    cached = known.get((kind, path.stem))
+                    if cached and cached[1].get(key) == digest:
+                        if kind == 'dataset':
+                            datasets[path.parent.name] = cached[0]
+                        continue
                     data = model.model_validate_json(content.decode('utf-8-sig'))
                     if str(data.id) in deleted and session.get(Dataset if kind == 'dataset' else Dashboard, str(data.id)) is None:
                         continue
                     canonical = path.with_name(f'{data.fingerprint or data.id}.json')
                     if path != canonical and canonical.is_file():
                         continue
-                    digest = hashlib.sha256(content).hexdigest()
-                    key = kind + '/' + path.relative_to(root).as_posix()
                     with session.begin_nested():
                         identity = session.scalar(select(ResourceIdentity).where(ResourceIdentity.fingerprint == (data.fingerprint or str(data.id))))
                         resource_model = Dataset if kind == 'dataset' else Dashboard
@@ -264,7 +299,10 @@ def synchronize_folders():
                             migrations.add((kind, identity.resource_id))
                             continue
                         if kind == 'dataset':
-                            local_id = import_dataset(data, path, session)
+                            if paths is not derived_paths and any(s.id == data.current_snapshot_id and s.fields[-1].get('derived') for s in data.snapshots):
+                                derived_paths.append(path)
+                                continue
+                            local_id = import_dataset(data, path, session, datasets)
                         else:
                             import_report(data, path, session, datasets)
                         identity = session.scalar(select(ResourceIdentity).where(ResourceIdentity.fingerprint == (data.fingerprint or str(data.id))))

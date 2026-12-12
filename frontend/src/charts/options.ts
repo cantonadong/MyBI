@@ -6,14 +6,25 @@ import { chartColors } from './palettes';
 export type Row = Record<string, unknown>;
 const categoryName = (value: unknown) => value == null ? 'NULL' : String(value);
 const fieldLabel = (config: ChartConfig, name: string) => config.fieldLabels?.[name] || name;
-function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' | 'zh-CN'): any {
+const minimumOf = (values: number[]) => values.reduce((low, value) => Math.min(low, value), Infinity);
+const maximumOf = (values: number[]) => values.reduce((high, value) => Math.max(high, value), -Infinity);
+function groupRows<K>(rows: Row[], key: (row: Row, index: number) => K) {
+  const groups = new Map<K, Row[]>();
+  rows.forEach((row, index) => {
+    const value = key(row, index);
+    const group = groups.get(value);
+    if (group) group.push(row);
+    else groups.set(value, [row]);
+  });
+  return groups;
+}
+function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' | 'zh-CN', heatmapY?: string[]): any {
   const formatField = (value: unknown, format?: FieldFormat) => fieldValue(value, format, locale);
   const formatValue = (value: number, format: ChartConfig['format']) => valueString(value, format, locale);
   const t = (text: string) => translate(locale, text);
   const d = c.dimension || '', m = c.measure || '', d2 = c.secondDimension || '', m2 = c.secondMeasure || '';
   const names = rows.map(r => categoryName(r[d])), values = rows.map(r => Number(r[m] ?? 0));
   const groupName = (group: unknown) => formatField(group, c.fieldFormats?.[c.legendField || '']);
-  const named = names.map((name, i) => ({ name, value: values[i] }));
   const colors = chartColors(c);
   // Legend value → theme colour by its place in legendDomain: the first value gets the first theme colour, and a value
   // keeps one colour in every chart of the canvas.
@@ -25,11 +36,22 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
   const label = { show: c.labels };
   if (c.type === 'candlestick') return { ...base, ...cart, yAxis: { ...cart.yAxis, scale: true }, series: [{ type: 'candlestick', name: c.title, data: rows.map(row => (c.measures || []).map(field => row[field] == null ? null : Number(row[field]))), itemStyle: { color: colors[0], color0: colors[1], borderColor: colors[0], borderColor0: colors[1] } }] };
   if (c.type === 'pie') return { ...base, series: [{ type: 'pie', radius: c.donut ? ['40%', '70%'] : '70%', data: slices(), label }] };
-  if (c.type === 'gauge') return { ...base, series: [{ type: 'gauge', max: Math.max(100, ...values), data: [{ value: values[0] || 0, name: fieldLabel(c, m) }] }] };
+  if (c.type === 'gauge') return { ...base, series: [{ type: 'gauge', max: Math.max(100, maximumOf(values)), data: [{ value: values[0] || 0, name: fieldLabel(c, m) }] }] };
   if (c.type === 'funnel') return { ...base, series: [{ type: 'funnel', sort: 'none', data: slices(), label }] };
-  if (c.type === 'radar') return { ...base, radar: { indicator: names.map(name => ({ name, max: Math.max(1, ...values) * 1.2 })) }, series: [{ type: 'radar', label, data: [{ name: fieldLabel(c, m), value: values }] }] };
-  if (c.type === 'scatter') { const groups = c.legendField ? [...new Set(rows.map(row => row[c.legendField!]))] : [undefined]; return { ...base, xAxis: { type: 'value', name: fieldLabel(c, d) }, yAxis: { type: 'value', name: fieldLabel(c, m) }, series: groups.map(group => ({ name: c.legendField ? JSON.stringify(group) : m, _displayName: c.legendField ? groupName(group) : fieldLabel(c, m), ...(c.legendField && fixedColor(group) ? { itemStyle: { color: fixedColor(group) } } : {}), type: 'scatter', label, data: rows.filter(row => !c.legendField || row[c.legendField] === group).map(r => [Number(r[d]), Number(r[m]), Number(r[m2] || 10)]), symbolSize: (v: number[]) => m2 ? Math.max(5, Math.min(60, Math.sqrt(Math.abs(v[2])))) : 12 })) }; }
-  if (c.type === 'heatmap') { const xs = [...new Set(names)], ys = [...new Set(rows.map(r => categoryName(r[d2])))]; return { ...base, grid: cart.grid, xAxis: { type: 'category', data: xs }, yAxis: { type: 'category', data: ys }, visualMap: { min: Math.min(...values), max: Math.max(...values), bottom: 0 }, series: [{ type: 'heatmap', data: rows.map(r => [xs.indexOf(categoryName(r[d])), ys.indexOf(categoryName(r[d2])), Number(r[m])]), label }] }; }
+  if (c.type === 'radar') {
+    const max = Math.max(1, maximumOf(values)) * 1.2;
+    return { ...base, radar: { indicator: names.map(name => ({ name, max })) }, series: [{ type: 'radar', label, data: [{ name: fieldLabel(c, m), value: values }] }] };
+  }
+  if (c.type === 'scatter') {
+    const groups = c.legendField ? groupRows(rows, row => row[c.legendField!]) : new Map([[undefined, rows]]);
+    return { ...base, xAxis: { type: 'value', name: fieldLabel(c, d) }, yAxis: { type: 'value', name: fieldLabel(c, m) }, series: [...groups].map(([group, points]) => ({ name: c.legendField ? JSON.stringify(group) : m, _displayName: c.legendField ? groupName(group) : fieldLabel(c, m), ...(c.legendField && fixedColor(group) ? { itemStyle: { color: fixedColor(group) } } : {}), type: 'scatter', label, data: points.map(r => [Number(r[d]), Number(r[m]), Number(r[m2] || 10)]), symbolSize: (v: number[]) => m2 ? Math.max(5, Math.min(60, Math.sqrt(Math.abs(v[2])))) : 12 })) }; }
+  if (c.type === 'heatmap') {
+    const xs = [...new Set(names)], ys = heatmapY!;
+    const x = new Map(xs.map((name, i) => [name, i])), y = new Map(ys.map((name, i) => [name, i]));
+    const data = rows.map((row, i) => [x.get(names[i]), y.get(categoryName(row[d2])), Number(row[m])]);
+    return { ...base, grid: cart.grid, xAxis: { type: 'category', data: xs }, yAxis: { type: 'category', data: ys },
+      visualMap: { min: minimumOf(values), max: maximumOf(values), bottom: 0 }, series: [{ type: 'heatmap', data, label }] };
+  }
   if (c.type === 'sankey') {
     if (!d2) throw new Error(t("桑基图需要第二维度作为目标节点"));
     const nodes = [...new Set(rows.flatMap(r => [categoryName(r[d]), String(r[d2])]))];
@@ -40,10 +62,10 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
     if (nodes.some(visit)) throw new Error(t("桑基图不支持循环连接"));
     return { ...base, series: [{ type: 'sankey', data: nodes.map(name => ({ name })), links, label }] };
   }
-  if (['tree', 'treemap', 'sunburst'].includes(c.type)) { const children = [...new Set(names)].map(name => { const matching = rows.filter(r => categoryName(r[d]) === name); return { name, value: matching.reduce((sum, row) => sum + Number(row[m]), 0), children: d2 ? matching.map(r => ({ name: String(r[d2]), value: Number(r[m]) })) : undefined }; }); return { ...base, series: [{ type: c.type, data: c.type === 'tree' ? [{ name: c.title || t("数据"), children }] : children, label: { show: c.labels ?? true } }] }; }
-  if (c.type === 'map') { if (!c.mapGeoJSON) throw new Error(t("请上传地图 GeoJSON 并绑定区域名称")); return { ...base, visualMap: { min: Math.min(...values), max: Math.max(...values) }, series: [{ type: 'map', map: mapName, roam: true, data: named, label }] }; }
-  if (c.type === 'histogram') { if (rows[0]?.__bin !== undefined) return { ...base, ...cart, xAxis: { type: 'category', data: rows.map(r => Number(r.__bin)) }, series: [{ type: 'bar', barCategoryGap: 0, data: rows.map(r => r.__count), label }] }; const count = Math.max(1, Math.ceil(Math.sqrt(values.length))), min = Math.min(...values), width = (Math.max(...values) - min) / count || 1; const bins = Array<number>(count).fill(0); values.forEach(v => bins[Math.min(count - 1, Math.floor((v - min) / width))]++); return { ...base, ...cart, xAxis: { type: 'category', data: bins.map((_, i) => `${min + i * width}–${min + (i + 1) * width}`) }, series: [{ type: 'bar', barCategoryGap: 0, data: bins, label }] }; }
-  if (c.type === 'boxplot') { const groups = [...new Set(names)]; const data = rows[0]?.__box ? rows.map(r => r.__box) : groups.map(g => { const v = rows.filter(r => categoryName(r[d]) === g).map(r => Number(r[m])).sort((a, b) => a - b); const q = (p: number) => { const i = (v.length - 1) * p, lo = Math.floor(i); return v[lo] + (v[Math.ceil(i)] - v[lo]) * (i - lo); }; return [v[0], q(.25), q(.5), q(.75), v[v.length - 1]]; }); return { ...base, ...cart, xAxis: { type: 'category', data: groups }, series: [{ type: 'boxplot', data, label }] }; }
+  if (['tree', 'treemap', 'sunburst'].includes(c.type)) { const children = [...groupRows(rows, (_, i) => names[i])].map(([name, matching]) => { return { name, value: matching.reduce((sum, row) => sum + Number(row[m]), 0), children: d2 ? matching.map(r => ({ name: String(r[d2]), value: Number(r[m]) })) : undefined }; }); return { ...base, series: [{ type: c.type, data: c.type === 'tree' ? [{ name: c.title || t("数据"), children }] : children, label: { show: c.labels ?? true } }] }; }
+  if (c.type === 'map') { if (!c.mapGeoJSON) throw new Error(t("请上传地图 GeoJSON 并绑定区域名称")); return { ...base, visualMap: { min: minimumOf(values), max: maximumOf(values) }, series: [{ type: 'map', map: mapName, roam: true, data: names.map((name, i) => ({ name, value: values[i] })), label }] }; }
+  if (c.type === 'histogram') { if (rows[0]?.__bin !== undefined) return { ...base, ...cart, xAxis: { type: 'category', data: rows.map(r => Number(r.__bin)) }, series: [{ type: 'bar', barCategoryGap: 0, data: rows.map(r => r.__count), label }] }; const count = Math.max(1, Math.ceil(Math.sqrt(values.length))), min = minimumOf(values), width = (maximumOf(values) - min) / count || 1; const bins = Array<number>(count).fill(0); values.forEach(v => bins[Math.min(count - 1, Math.floor((v - min) / width))]++); return { ...base, ...cart, xAxis: { type: 'category', data: bins.map((_, i) => `${min + i * width}–${min + (i + 1) * width}`) }, series: [{ type: 'bar', barCategoryGap: 0, data: bins, label }] }; }
+  if (c.type === 'boxplot') { const groups = [...new Set(names)]; const data = rows[0]?.__box ? rows.map(r => r.__box) : [...groupRows(rows, (_, i) => names[i]).values()].map(group => { const v = group.map(r => Number(r[m])).sort((a, b) => a - b); const q = (p: number) => { const i = (v.length - 1) * p, lo = Math.floor(i); return v[lo] + (v[Math.ceil(i)] - v[lo]) * (i - lo); }; return [v[0], q(.25), q(.5), q(.75), v[v.length - 1]]; }); return { ...base, ...cart, xAxis: { type: 'category', data: groups }, series: [{ type: 'boxplot', data, label }] }; }
   if (c.type === 'waterfall') {
     let total = 0;
     const spans = values.map((value, index) => { const before = total; total += value; return [index, before, total]; });
@@ -53,7 +75,7 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
   const series: any[] = metrics.map((metric, index) => {
     const type = c.type === 'mixed' ? (c.metricSeries?.[index] || c.mixedSeries?.[metric])?.type || (index ? 'line' : 'bar') : ['line', 'area'].includes(c.type) ? 'line' : 'bar';
     const axisIndex = ['mixed', 'line'].includes(c.type) && (c.metricSeries?.[index] || c.mixedSeries?.[metric])?.axis === 'right' ? 1 : 0;
-    return { name: metrics.indexOf(metric) !== metrics.lastIndexOf(metric) ? JSON.stringify([index, metric]) : metric, _displayName: fieldLabel(c, metric), _field: metric, type, ...(['mixed', 'line'].includes(c.type) ? { [c.horizontal ? 'xAxisIndex' : 'yAxisIndex']: axisIndex } : {}), data: rows.map(row => row[metric] == null ? null : Number(row[metric])), smooth: c.smooth, areaStyle: c.type === 'area' ? {} : undefined, stack: c.stacked ? c.type === 'mixed' ? type === 'bar' ? `bar-${axisIndex}` : undefined : c.type === 'line' ? `line-${axisIndex}` : 'total' : undefined, label };
+    return { name: metrics.indexOf(metric) !== metrics.lastIndexOf(metric) ? JSON.stringify([index, metric]) : metric, _displayName: fieldLabel(c, metric), _field: metric, type, ...(['mixed', 'line'].includes(c.type) ? { [c.horizontal ? 'xAxisIndex' : 'yAxisIndex']: axisIndex } : {}), data: c.legendField ? [] : rows.map(row => row[metric] == null ? null : Number(row[metric])), smooth: c.smooth, areaStyle: c.type === 'area' ? {} : undefined, stack: c.stacked ? c.type === 'mixed' ? type === 'bar' ? `bar-${axisIndex}` : undefined : c.type === 'line' ? `line-${axisIndex}` : 'total' : undefined, label };
   });
   if (['bar', 'line', 'area'].includes(c.type)) cart.yAxis = { ...cart.yAxis, min: c.axisSettings?.left?.min, max: c.axisSettings?.left?.max };
   if (c.type === 'mixed' || (c.type === 'line' && metrics.some((metric, index) => (c.metricSeries?.[index] || c.mixedSeries?.[metric])?.axis === 'right'))) {
@@ -70,14 +92,21 @@ function buildOption(c: ChartConfig, rows: Row[], mapName: string, locale: 'en' 
       const ranks = new Map(c.legendOrder.map((value, index) => [JSON.stringify(value), index]));
       groups.sort((a, b) => (ranks.get(JSON.stringify(a)) ?? ranks.size) - (ranks.get(JSON.stringify(b)) ?? ranks.size));
     } else if (domainRanks) groups.sort((a, b) => (domainRanks.get(JSON.stringify(a)) ?? domainRanks.size) - (domainRanks.get(JSON.stringify(b)) ?? domainRanks.size));
-    const indexed = new Map(rows.map(row => [JSON.stringify([row[d], row[field]]), row]));
-    const exclusiveGroups = indexed.size === categories.length;
+    const indexed = new Map<unknown, Map<unknown, Row>>();
+    let pairs = 0;
+    for (const row of rows) {
+      let byCategory = indexed.get(row[field]);
+      if (!byCategory) indexed.set(row[field], byCategory = new Map());
+      if (!byCategory.has(row[d])) pairs++;
+      byCategory.set(row[d], row);
+    }
+    const exclusiveGroups = pairs === categories.length;
     const templates = [...series];
     series.splice(0, series.length);
     // Several stacked metrics split by a legend field: each legend value gets its own stack (one bar per group made of
     // the metrics) instead of piling every group onto one bar. A single metric still stacks the groups together.
     const stackPerGroup = metrics.length > 1 && !exclusiveGroups;
-    groups.forEach(group => templates.forEach((template, index) => series.push({ ...template, name: JSON.stringify([group, template.name]), ...(exclusiveGroups && template.type === 'bar' && !template.stack ? { stack: JSON.stringify(['legend', template.name]) } : stackPerGroup && template.stack ? { stack: JSON.stringify([template.stack, group]), name: template.name, _legendName: template._displayName, _keepColor: true, itemStyle: { ...template.itemStyle, color: colors[index % colors.length] } } : {}), _displayName: groupName(group) + (metrics.length > 1 ? ' · ' + template._displayName : ''), _group: group, _metricIndex: index, data: categories.map(category => indexed.get(JSON.stringify([category, group]))?.[template._field] ?? null) })));
+    groups.forEach(group => templates.forEach((template, index) => series.push({ ...template, name: JSON.stringify([group, template.name]), ...(exclusiveGroups && template.type === 'bar' && !template.stack ? { stack: JSON.stringify(['legend', template.name]) } : stackPerGroup && template.stack ? { stack: JSON.stringify([template.stack, group]), name: template.name, _legendName: template._displayName, _keepColor: true, itemStyle: { ...template.itemStyle, color: colors[index % colors.length] } } : {}), _displayName: groupName(group) + (metrics.length > 1 ? ' · ' + template._displayName : ''), _group: group, _metricIndex: index, data: categories.map(category => indexed.get(group)?.get(category)?.[template._field] ?? null) })));
     // One colour per legend value (× metric) on the canvas, taken from the theme palette in legendDomain order.
     if (domainRanks) series.forEach(item => {
       if (item._keepColor) return;
@@ -199,7 +228,7 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
     });
     rows = spaced;
   }
-  const option = buildOption(c, rows, mapName, locale);
+  const option = buildOption(c, rows, mapName, locale, originalHeatmapY);
   const legendObjects = ['pie', 'funnel'].includes(c.type) ? option.series[0].data : option.series;
   option.legend.show = chartLegend(c, new Set(legendObjects.map((item: any) => item.name).filter((name: unknown) => name != null)).size);
   if (c.type === 'funnel') option.legend.data = [...new Set(legendObjects.map((stage: { name: string }) => stage.name))];
@@ -215,10 +244,6 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
       textStyle: { width: Math.max(1, width - 20), overflow: 'break', rich: {}, height: 16, lineHeight: 16 },
     };
     Object.assign(option.series[0], { left: 12, right: width + Math.min(54, Math.floor(size.width / 4)), top: 16, bottom: 16 });
-  }
-  if (originalHeatmapY) {
-    option.series[0].data.forEach((point: number[]) => { point[1] = originalHeatmapY.indexOf(option.yAxis.data[point[1]]); });
-    option.yAxis.data = originalHeatmapY;
   }
   // One legend entry per metric when grouped stacks share metric colours; tooltips still name the group.
   const seriesNames = new Map<string, string>(option.series.map((series: any) => [series.name, series._legendName || series._displayName || series.name]));
@@ -433,8 +458,8 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
     const axis = Array.isArray(axes) ? axes[(horizontal ? series.xAxisIndex : series.yAxisIndex) || 0] : axes;
     if (axis?.type === 'value') {
       const values = c.baselines.map(baseline => baseline.value);
-      axis.dataMin = Math.min(...values);
-      axis.dataMax = Math.max(...values);
+      axis.dataMin = minimumOf(values);
+      axis.dataMax = maximumOf(values);
       series.markLine = {
         symbol: 'none', precision: -1,
         tooltip: { show: true, trigger: 'item', formatter: ({ name }: { name: string }) => name },
@@ -497,7 +522,7 @@ export function optionFor(c: ChartConfig, rows: Row[], mapName = 'dashboard-map'
     const ascending = dates.every((value: number, index: number) => Number.isFinite(value) && (!index || value >= dates[index - 1]));
     const descending = dates.every((value: number, index: number) => Number.isFinite(value) && (!index || value <= dates[index - 1]));
     if (dates.length && (ascending || descending)) {
-      const minimum = Math.min(...dates), maximum = Math.max(...dates);
+      const minimum = dates[ascending ? 0 : dates.length - 1], maximum = dates[ascending ? dates.length - 1 : 0];
       const chronological = dates.map((date: number, index: number) => ({ date, index })).sort((a: any, b: any) => a.date - b.date);
       // The last point stands for its whole bucket (e.g. 10-01 = all of October), so annotations starting inside it still show.
       const lastBucketEnd = numericAnnotations ? maximum : maximum + Math.max(0, chronological.length > 1 ? maximum - chronological[chronological.length - 2].date - 864e5 : 0);

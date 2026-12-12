@@ -137,7 +137,7 @@ def create_source(body: SourceRequest):
     result = publish(body.name.strip(), preview, 'dynamic', formats=body.formats, identity=identity, on_publish=on_publish, annotation_fields=body.annotation_fields, annotation_merge=body.annotation_merge)
     if body.preview_id:
         discard_source_preview(body.preview_id)
-    return {**dataset_payload(*get_pair(result['id'])), 'duration_seconds': duration, 'cache_hit': False}
+    return {**result, 'duration_seconds': duration, 'cache_hit': False}
 
 
 @router.get('/datasets/{dataset_id}/dynamic')

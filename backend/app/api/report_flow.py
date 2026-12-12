@@ -132,6 +132,19 @@ def get_flow(report_id: str):
     return flow_payload(report_id)
 
 
+@router.get('/{report_id}/running')
+def flow_running(report_id: str):
+    with runs_lock:
+        if runs.get(report_id):
+            return True
+    with SessionLocal() as session:
+        if session.scalar(select(ScheduledQuery.id).where(
+                ScheduledQuery.report_id == report_id, ScheduledQuery.lease_token.is_not(None)).limit(1)):
+            return True
+        active = set(session.scalars(select(DynamicSource.dataset_id).where(DynamicSource.lease_token.is_not(None))))
+        return bool(active and active.intersection(report_dataset_ids(report_or_404(session, report_id).document)))
+
+
 class FlowTaskRequest(BaseModel):
     name: str = Field(default='', max_length=255)
     connection_id: str = Field(min_length=1, max_length=36)

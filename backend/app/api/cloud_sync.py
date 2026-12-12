@@ -8,7 +8,7 @@ Then, if content here differs from the cloud, this machine uploads its full back
 latest backups. Runs every 30 minutes when enabled, or on demand."""
 import base64
 import hashlib
-import io
+from typing import BinaryIO
 import json
 import logging
 import os
@@ -71,13 +71,16 @@ def payload(config: dict) -> dict:
             'last_error': config.get('last_error'), 'last_result': config.get('last_result')}
 
 
-def dav(config: dict, method: str, name: str = '', data: bytes | None = None, headers: dict | None = None) -> bytes:
+def dav(config: dict, method: str, name: str = '', data: BinaryIO | None = None, headers: dict | None = None, *, output: BinaryIO | None = None) -> bytes:
     from ..dynamic import cipher
     password = cipher().decrypt(config['password'].encode()).decode()
     token = base64.b64encode(f"{config['username']}:{password}".encode()).decode()
     url = config['url'].rstrip('/') + '/' + FOLDER + '/' + urllib.parse.quote(name)
     request = urllib.request.Request(url, data=data, method=method, headers={'Authorization': 'Basic ' + token, **(headers or {})})
     with urllib.request.urlopen(request, timeout=300) as response:
+        if output is not None:
+            shutil.copyfileobj(response, output, length=1024 * 1024)
+            return b''
         return response.read()
 
 
@@ -107,14 +110,10 @@ SAFETY = PROJECT_ROOT / 'data' / 'cloud-sync-backups'
 SAFETY_KEEP = 5
 
 
-def keep_local_copy():
+def keep_local_copy(path):
     """Before another machine's content replaces this one, keep a full backup here (Settings → import restores it)."""
-    path = build_backup({})
-    try:
-        SAFETY.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, SAFETY / f"MyBI-before-sync-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip")
-    finally:
-        Path(path).unlink(missing_ok=True)
+    SAFETY.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(path, SAFETY / f"MyBI-before-sync-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.zip")
     for old in sorted(SAFETY.glob('MyBI-before-sync-*.zip'))[:-SAFETY_KEEP]:
         old.unlink(missing_ok=True)
 
@@ -124,6 +123,7 @@ BASE = PROJECT_ROOT / 'data' / 'cloud-sync-base.db'  # what this machine and the
 VOLATILE = {
     'scheduled_queries': {'next_run_at', 'last_run_at', 'duration_seconds', 'row_count', 'last_error', 'lease_until', 'lease_token', 'run_pid', 'run_started_at'},
     'dynamic_sources': {'next_run_at', 'last_run_at', 'duration_seconds', 'last_error', 'lease_until', 'lease_token'},
+    'experiments': {'next_run_at', 'last_run_at', 'duration_seconds', 'last_error', 'lease_until', 'lease_token'},
     'dataset_snapshots': {'storage_uri'},
     'resource_identities': {'local_id', 'file_state', 'updated_at'},
 }
@@ -142,7 +142,9 @@ def table_rows(db, table: str) -> dict:
         return {}
     db.row_factory = sqlite3.Row
     try:
-        rows = [dict(row) for row in db.execute(f'select * from {table}')]
+        # Immutable result payloads stay on disk. The merge only compares identity and ownership.
+        fields = 'id, experiment_id, created_at' if table == 'experiment_results' else '*'
+        rows = [dict(row) for row in db.execute(f'select {fields} from {table}')]
     finally:
         db.row_factory = None
     if table == 'resource_identities':
@@ -165,6 +167,8 @@ def normal(table: str, row: dict | None, columns: set[str] | None = None):
                 parsed = json.loads(value)
                 if isinstance(parsed, dict):
                     parsed.pop('password', None)
+                    if name == 'config':
+                        parsed.pop('sync_requires_connection', None)
                 value = json.dumps(parsed, ensure_ascii=False, sort_keys=True)
             except ValueError:
                 pass
@@ -191,7 +195,6 @@ def merge_remote(remote_zip: str, local_zip: str, base_db: Path | None = BASE) -
     machine holds changes the cloud lacks)."""
     handle, remote_db = tempfile.mkstemp(suffix='.db'); os.close(handle)
     handle, local_db = tempfile.mkstemp(suffix='.db'); os.close(handle)
-    handle, merged_zip = tempfile.mkstemp(suffix='.zip'); os.close(handle)
     try:
         with zipfile.ZipFile(remote_zip) as archive, archive.open('database/mybi.db') as source, open(remote_db, 'wb') as target:
             shutil.copyfileobj(source, target)
@@ -245,8 +248,33 @@ def merge_remote(remote_zip: str, local_zip: str, base_db: Path | None = BASE) -
                     l, r = L[table].get(key), R[table].get(key)
                     nl, nr = normal(table, l, shared), normal(table, r, shared)
                     owner = (l or r).get(DELETED_KEYS.get(table, ''))
+                    if table == 'chart_comments' and (l or r).get('dashboard_id') == 'experiments':
+                        owner = (l or r).get('chart_id')
                     if nl == nr:
                         side = 'local'
+                    elif table.startswith('experiment') and r is None and owner not in remote_deleted:
+                        # Absent optional tables and missing snapshots are not deletion records.
+                        side, pushed = 'local', True
+                    elif table.startswith('experiment') and l is None and owner not in local_deleted:
+                        side = 'remote'
+                        label = LABELS.get(table, table)
+                        pulled[label] = pulled.get(label, 0) + 1
+                    elif table in {'experiment_results', 'experiment_events'} and l and r:
+                        side = 'local'
+                    elif table == 'experiments' and l and r and l.get('latest_result_id') != r.get('latest_result_id') and normal(
+                            table, l, shared - {'latest_result_id'}) == normal(table, r, shared - {'latest_result_id'}):
+                        # Completing a run does not increment the experiment's design version.
+                        def result_order(records, item):
+                            result_id = item.get('latest_result_id')
+                            result = records['experiment_results'].get(result_id)
+                            if not result or result['experiment_id'] != key:
+                                return '', ''
+                            return result['created_at'] or '', result_id
+                        if result_order(R, r) > result_order(L, l):
+                            side = 'remote'
+                            pulled[table] = pulled.get(table, 0) + 1
+                        else:
+                            side, pushed = 'local', True
                     elif l is None and owner in local_deleted:
                         # Deleted here: it never comes back from an upload that does not know the deletion yet.
                         side, pushed = 'local', True
@@ -283,13 +311,25 @@ def merge_remote(remote_zip: str, local_zip: str, base_db: Path | None = BASE) -
                 return {}, pushed
             # The merged content goes into a copy of this machine's database (this machine's schema, so no column is
             # lost to an older upload's schema); the cloud's data files stay in the zip for new records.
+            local.execute('ATTACH DATABASE ? AS incoming', (remote_db,))
             with local:
                 for table in reversed(REPLACE_TABLES):
+                    if table == 'experiment_results':
+                        continue
                     if local.execute("select 1 from sqlite_master where type='table' and name=?", (table,)).fetchone():
                         local.execute(f'delete from {table}')
                 for table in REPLACE_TABLES:
                     names = [row[1] for row in local.execute(f'pragma table_info({table})')]
                     if not names:
+                        continue
+                    if table == 'experiment_results':
+                        local.execute('CREATE TEMP TABLE selected_results (id TEXT PRIMARY KEY)')
+                        local.executemany('INSERT INTO selected_results VALUES (?)', ((row['id'],) for row in merged[table]))
+                        local.execute('DELETE FROM main.experiment_results WHERE id NOT IN (SELECT id FROM selected_results)')
+                        if R[table]:
+                            local.execute(f'INSERT INTO main.experiment_results ({", ".join(names)}) '
+                                          f'SELECT {", ".join(names)} FROM incoming.experiment_results '
+                                          'WHERE id IN (SELECT id FROM selected_results) AND id NOT IN (SELECT id FROM main.experiment_results)')
                         continue
                     used: set = set()
                     for row in merged[table]:
@@ -309,15 +349,11 @@ def merge_remote(remote_zip: str, local_zip: str, base_db: Path | None = BASE) -
             remote.close(); local.close()
             if base:
                 base.close()
-        with zipfile.ZipFile(remote_zip) as source, zipfile.ZipFile(merged_zip, 'w', zipfile.ZIP_DEFLATED) as target:
-            for item in source.infolist():
-                if item.filename != 'database/mybi.db':
-                    target.writestr(item, source.read(item.filename))
-            target.write(local_db, 'database/mybi.db')
-        replace_backup(merged_zip)
+        # The merged database already exists on disk. Only new snapshot files come from the remote ZIP.
+        replace_backup(remote_zip, merged_db=local_db)
         return pulled, pushed
     finally:
-        for path in (remote_db, local_db, merged_zip):
+        for path in (remote_db, local_db):
             Path(path).unlink(missing_ok=True)
 
 
@@ -335,8 +371,10 @@ def common_base(config: dict, machine: str, remote_zip: str, files: list[str], t
     name = f'MyBI-{machine}-{ack}.zip'
     if name not in files:
         return BASE, ack  # shortcut: falls back to the last synced content if that upload was removed by hand
-    with zipfile.ZipFile(io.BytesIO(dav(config, 'GET', name))) as archive, archive.open('database/mybi.db') as source, open(target, 'wb') as output:
-        shutil.copyfileobj(source, output)
+    with tempfile.TemporaryFile() as download:
+        dav(config, 'GET', name, output=download)
+        with zipfile.ZipFile(download) as archive, archive.open('database/mybi.db') as source, open(target, 'wb') as output:
+            shutil.copyfileobj(source, output)
     return target, ack
 
 
@@ -376,9 +414,10 @@ def sync() -> dict:
             handle, base_db = tempfile.mkstemp(suffix='.db'); os.close(handle)
             local = build_backup({})
             try:
-                Path(path).write_bytes(dav(config, 'GET', newest))
+                with open(path, 'wb') as download:
+                    dav(config, 'GET', newest, output=download)
                 base, ack = common_base(config, machine, path, files, Path(base_db))
-                keep_local_copy()
+                keep_local_copy(local)
                 taken, sent = merge_remote(path, local, base)
                 for label, count in taken.items():
                     pulled[label] = pulled.get(label, 0) + count
@@ -403,7 +442,8 @@ def sync() -> dict:
                     archive.writestr(SYNC_STATE, json.dumps({'machine': machine, 'merged': merged_from}))
                 moment = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
                 name = f'MyBI-{machine}-{moment}.zip'
-                dav(config, 'PUT', name, Path(path).read_bytes(), {'Content-Type': 'application/zip'})
+                with open(path, 'rb') as upload:
+                    dav(config, 'PUT', name, upload, {'Content-Type': 'application/zip', 'Content-Length': str(os.fstat(upload.fileno()).st_size)})
                 config['synced_stamp'] = moment
                 files.append(name)
             config['synced_hash'] = digest

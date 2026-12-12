@@ -3,6 +3,12 @@ import { optionFor } from './options';
 import { chartRegistry } from './registry';
 const rows = [{ region: 'A', target: 'B', amount: 10, profit: 3 }, { region: 'A', target: 'C', amount: 20, profit: 5 }];
 describe('chart adapters', () => {
+  it('preserves heatmap Y positions when sorting and limiting X categories', () => {
+    const option = optionFor({ type: 'heatmap', dimension: 'region', secondDimension: 'target', measure: 'amount',
+      xAxisSort: 'desc', labelLimit: 1 }, [...rows, { region: 'Z', target: 'C', amount: 5 }]);
+    expect(option.yAxis.data).toEqual(['B', 'C']);
+    expect(option.series[0].data).toEqual([[0, 1, 5]]);
+  });
   it('sets category axis density independently of data label density', () => {
     const config = { type: 'bar' as const, dimension: 'region', measure: 'amount', labels: true, labelDensity: 'all' as const, axisLabelDensity: '2' as const };
     const wide = { width: 800, height: 300 };

@@ -25,6 +25,9 @@ from .api.sources import router as sources_router
 from .api.scheduled_queries import router as scheduled_queries_router
 from .api.report_flow import router as report_flow_router
 from .api.access import router as access_router
+from .experiments.models import Experiment
+from .experiments import assignment
+from .experiments.api import router as experiments_router, metrics_router as experiment_metrics_router, sources_router as experiment_sources_router
 from .storage import materialize_existing
 from .connections import router as connections_router, migrate_connections
 from .shared_data import synchronize_connections
@@ -43,6 +46,8 @@ async def lifespan(app):
     release_orphaned_runs()
     with SessionLocal.begin() as session:
         session.execute(update(DynamicSource).where(DynamicSource.lease_token.is_not(None)).values(lease_token=None, lease_until=None))
+        # Experiment computations run in threads of this process: a lease left at startup belongs to a killed run.
+        session.execute(update(Experiment).where(Experiment.lease_token.is_not(None)).values(lease_token=None, lease_until=None))
     stop = Event()
     worker = None
     if os.getenv('MYBI_SCHEDULER', 'true').lower() == 'true':
@@ -119,6 +124,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 Base.metadata.create_all(engine)
+for index in Base.metadata.tables['experiment_results'].indexes:
+    index.create(engine, checkfirst=True)
 with engine.begin() as connection:
     if 'author_id' not in {column['name'] for column in inspect(connection).get_columns('chart_comments')}:
         connection.execute(text('ALTER TABLE chart_comments ADD COLUMN author_id INTEGER NOT NULL DEFAULT 1'))
@@ -167,6 +174,10 @@ app.include_router(sources_router)
 app.include_router(report_flow_router)
 app.include_router(scheduled_queries_router)
 app.include_router(access_router)
+app.include_router(experiment_sources_router)
+app.include_router(experiment_metrics_router)
+app.include_router(assignment.router)
+app.include_router(experiments_router)
 app.include_router(connections_router)
 app.include_router(public_access.router)
 
@@ -220,13 +231,23 @@ if WEB_DIST.is_dir():
     @app.get('/permissions', include_in_schema=False)
     @app.get('/users', include_in_schema=False)
     @app.get('/settings', include_in_schema=False)
+    @app.get('/experiments', include_in_schema=False)
+    @app.get('/experiments/metrics', include_in_schema=False)
+    @app.get('/experiments/sources', include_in_schema=False)
+    @app.get('/experiments/insights', include_in_schema=False)
     def module_page():
         return FileResponse(WEB_DIST / 'index.html')
 
     @app.get('/reports/{report_id}', include_in_schema=False)
     @app.get('/view/{report_id}', include_in_schema=False)
     @app.get('/portal/{report_id}', include_in_schema=False)
+    @app.get('/experiments/{report_id}', include_in_schema=False)
     def report_page(report_id: str):
+        return FileResponse(WEB_DIST / 'index.html')
+
+    @app.get('/experiments/{experiment_id}/alerts', include_in_schema=False)
+    @app.get('/experiments/{experiment_id}/edit', include_in_schema=False)
+    def experiment_edit_page(experiment_id: str):
         return FileResponse(WEB_DIST / 'index.html')
 
     app.mount('/', StaticFiles(directory=WEB_DIST, html=True), name='web')

@@ -67,7 +67,11 @@ def build_backup(local_settings: dict[str, str]) -> str:
             tables = {row[0] for row in target.execute("select name from sqlite_master where type='table'")}
             for table in PASSWORD_TABLES:
                 if table in tables:
-                    target.execute(f"update {table} set config = json_remove(config, '$.password') where json_valid(config)")
+                    target.execute(f"update {table} set config = json_remove(config, '$.password', '$.sync_requires_connection') where json_valid(config)")
+            if 'experiments' in tables:
+                target.execute("UPDATE experiments SET document=json_replace(document,'$.notify.webhook','', '$.notify.email',json('false')) WHERE json_valid(document)")
+            if 'experiment_results' in tables:
+                target.execute("UPDATE experiment_results SET inputs=json_remove(inputs,'$.design.notify') WHERE json_valid(inputs)")
             target.commit()
             target.execute('vacuum')  # drop the stripped passwords from free pages too
         finally:
@@ -97,11 +101,13 @@ def build_backup(local_settings: dict[str, str]) -> str:
 # Import: content is merged (rows whose id already exists are kept as they are), settings are replaced.
 # Order matters for references; tables with a unique name map a same-named existing row instead of adding a copy.
 MERGE_TABLES = ('saved_connections', 'departments', 'directory_users', 'roles', 'datasets', 'dataset_snapshots', 'dynamic_sources',
-                'scheduled_queries', 'dashboards', 'published_dashboards', 'report_permissions', 'portals', 'chart_comments')
+                'scheduled_queries', 'dashboards', 'published_dashboards', 'report_permissions', 'portals', 'chart_comments',
+                'experiment_entities', 'experiment_sources', 'experiment_metrics', 'experiments', 'experiment_results', 'experiment_events', 'experiment_allocations', 'experiment_permissions')
 UNIQUE_NAMES = {'saved_connections': 'name', 'departments': 'name', 'directory_users': 'username', 'roles': 'name'}
 PRIMARY_KEYS = {'dynamic_sources': 'dataset_id', 'report_permissions': 'report_id'}
 LABELS = {'datasets': 'datasets', 'dashboards': 'reports', 'scheduled_queries': 'scheduled', 'saved_connections': 'connections', 'portals': 'portals',
-          'directory_users': 'users', 'roles': 'roles', 'departments': 'departments', 'chart_comments': 'comments'}
+          'directory_users': 'users', 'roles': 'roles', 'departments': 'departments', 'chart_comments': 'comments',
+          'experiment_entities': 'experiment_entities', 'experiment_sources': 'experiment_sources', 'experiment_metrics': 'experiment_metrics', 'experiments': 'experiments'}
 
 
 def columns(db, schema: str, table: str) -> list[str]:
@@ -121,23 +127,81 @@ async def import_all(file: UploadFile = File(...)):
 
 
 # Rows that exist on both sides are replaced by the backup's row when its version is higher (cloud sync).
-VERSIONED_TABLES = ('datasets', 'dashboards')
+VERSIONED_TABLES = ('datasets', 'dashboards', 'experiments', 'experiment_metrics', 'experiment_entities', 'experiment_sources', 'experiment_allocations', 'experiment_permissions')
 # Column naming the owning resource, per table: cloud sync skips rows of resources deleted on this machine.
 DELETED_KEYS = {'dashboards': 'id', 'published_dashboards': 'id', 'report_permissions': 'report_id', 'chart_comments': 'dashboard_id',
-                'datasets': 'id', 'dataset_snapshots': 'dataset_id', 'dynamic_sources': 'dataset_id', 'scheduled_queries': 'id', 'portals': 'id'}
+                'datasets': 'id', 'dataset_snapshots': 'dataset_id', 'dynamic_sources': 'dataset_id', 'scheduled_queries': 'id', 'portals': 'id',
+                'experiments': 'id', 'experiment_results': 'experiment_id', 'experiment_events': 'experiment_id', 'experiment_permissions': 'id', 'experiment_metrics': 'id', 'experiment_entities': 'id', 'experiment_sources': 'id'}
 
 
 # Cloud sync replaces this machine's content with another machine's newer upload: every content table, in reference
 # order (cleared in reverse). Machine-local things stay: passwords, the local account, profile, settings files, and
 # the state of runs in progress here.
 REPLACE_TABLES = ('resource_identities', *MERGE_TABLES)
-RUN_STATE = {'scheduled_queries': ('lease_until', 'lease_token', 'run_pid', 'run_started_at'), 'dynamic_sources': ('lease_until', 'lease_token')}
+RUN_STATE = {'scheduled_queries': ('lease_until', 'lease_token', 'run_pid', 'run_started_at'), 'dynamic_sources': ('lease_until', 'lease_token'),
+             'experiments': ('lease_until', 'lease_token')}
 
 
-def replace_backup(zip_path: str) -> dict:
+def local_experiment_channels(document, local_document=None):
+    """Never import a notification destination or enable email on a different machine."""
+    data = json.loads(document)
+    local = (json.loads(local_document).get('notify') or {}) if local_document else {}
+    notify = data.get('notify')
+    if notify is None and local:
+        data['notify'] = notify = dict(local)
+    if isinstance(notify, dict):
+        notify['webhook'] = local.get('webhook') or ''
+        notify['email'] = local.get('email') is True
+    return json.dumps(data, separators=(',', ':'))
+
+
+def copy_results(db, shared, *, merge=False, skip_deleted=False):
+    # Immutable result payloads can be much larger than RAM. Keep the copy inside the import transaction.
+    names = ', '.join(shared)
+    fields = ', '.join("json_remove(src.inputs, '$.design.notify')" if name == 'inputs' else f'src.{name}' for name in shared)
+    conditions = ['EXISTS (SELECT 1 FROM main.experiments e WHERE e.id = src.experiment_id)']
+    if merge:
+        conditions.append('NOT EXISTS (SELECT 1 FROM main.experiment_results r WHERE r.id = src.id)')
+    if skip_deleted:
+        conditions.append('NOT EXISTS (SELECT 1 FROM main.deleted_resources d WHERE d.id = src.experiment_id)')
+    return db.execute(f'INSERT INTO main.experiment_results ({names}) SELECT {fields} '
+                      f'FROM backup.experiment_results src WHERE {" AND ".join(conditions)}').rowcount
+
+
+def validate_current_links(db):
+    """Reject incomplete live references before committing a restore or cloud merge."""
+    missing = db.execute("""SELECT 1 FROM main.datasets d LEFT JOIN main.dataset_snapshots s
+        ON s.id=d.current_snapshot_id AND s.dataset_id=d.id
+        WHERE d.current_snapshot_id IS NOT NULL AND s.id IS NULL LIMIT 1""").fetchone()
+    if missing:
+        raise HTTPException(422, '同步数据缺少当前快照，已取消导入')
+    for (schema,) in db.execute("""SELECT s.schema_json FROM main.datasets d
+            JOIN main.dataset_snapshots s ON s.id=d.current_snapshot_id
+            WHERE instr(s.schema_json, '"derived"') > 0"""):
+        fields = json.loads(schema)
+        spec = fields[-1].get('derived') if fields else None
+        if spec is None:
+            continue
+        for side in ('a', 'b'):
+            source = spec.get(side) if isinstance(spec, dict) else None
+            key = source.get('id') if isinstance(source, dict) else None
+            if not isinstance(key, str) or not db.execute(
+                    'SELECT 1 FROM main.datasets WHERE id=? AND current_snapshot_id IS NOT NULL', (key,)).fetchone():
+                raise HTTPException(422, '衍生指标缺少来源数据集，已取消导入')
+    if not db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='experiments'").fetchone():
+        return
+    if db.execute("""SELECT 1 FROM main.experiments e LEFT JOIN main.experiment_results r
+            ON r.id=e.latest_result_id AND r.experiment_id=e.id
+            WHERE e.latest_result_id IS NOT NULL AND r.id IS NULL LIMIT 1""").fetchone():
+        raise HTTPException(422, '实验缺少最新结果，已取消导入')
+
+
+def replace_backup(zip_path: str, *, merged_db: str | None = None) -> dict:
     from ..dynamic import cipher
     from ..storage import dataset_dir, write_dataset, write_report
-    handle, db_copy = tempfile.mkstemp(suffix='.db'); os.close(handle)
+    db_copy = merged_db
+    if db_copy is None:
+        handle, db_copy = tempfile.mkstemp(suffix='.db'); os.close(handle)
     copied: list[Path] = []
     archive = None
     try:
@@ -146,8 +210,9 @@ def replace_backup(zip_path: str) -> dict:
             manifest = json.loads(archive.read('manifest.json'))
             if manifest.get('format') != FORMAT:
                 raise ValueError
-            with archive.open('database/mybi.db') as source, open(db_copy, 'wb') as target:
-                shutil.copyfileobj(source, target)
+            if merged_db is None:
+                with archive.open('database/mybi.db') as source, open(db_copy, 'wb') as target:
+                    shutil.copyfileobj(source, target)
         except (zipfile.BadZipFile, KeyError, ValueError):
             raise HTTPException(422, '不是有效的 MyBI 全部导出文件') from None
         names = set(archive.namelist())
@@ -176,10 +241,13 @@ def replace_backup(zip_path: str) -> dict:
             counts: dict[str, int] = {}
             for table in tables:
                 shared = [name for name in columns(db, 'main', table) if name in columns(db, 'backup', table)]
+                if table == 'experiment_results':
+                    plan.append((table, shared, []))
+                    continue
                 key = PRIMARY_KEYS.get(table, 'local_id' if table == 'resource_identities' else 'id')
                 local = {row[0]: dict(zip(shared, row[1:])) for row in db.execute(f'select {key}, {", ".join(shared)} from main.{table}')}
                 rows, kept, pairs = [], set(), set()
-                for row in db.execute(f'select {", ".join(shared)} from backup.{table}').fetchall():
+                for row in db.execute(f'select {", ".join(shared)} from backup.{table}'):
                     item = dict(zip(shared, row))
                     if table == 'directory_users' and me and (item[key] in remap or item[key] == me[0]):
                         continue  # stands for this machine's account, which stays
@@ -189,14 +257,22 @@ def replace_backup(zip_path: str) -> dict:
                             continue  # two accounts merged into this machine's account
                         pairs.add((item['kind'], item['resource_id']))
                     mine = local.get(item[key])
+                    if table == 'experiments':
+                        item['document'] = local_experiment_channels(item['document'], mine and mine.get('document'))
                     if table in PASSWORD_TABLES and isinstance(item.get('config'), str):
                         config = json.loads(item['config'])
-                        if 'password' not in config:  # passwords are never exported: keep the one saved here
-                            saved = json.loads(mine['config']).get('password') if mine and isinstance(mine.get('config'), str) else None
-                            if saved:
-                                config['password'] = saved
-                            elif table == 'saved_connections' or config.get('host'):
-                                config['password'] = cipher().encrypt(b'').decode()
+                        config.pop('password', None)
+                        local_config = json.loads(mine['config']) if mine and isinstance(mine.get('config'), str) else {}
+                        endpoint = ('connection_id', 'host', 'port', 'database', 'user', 'redshift', 'tls', 'trust_server_certificate')
+                        same_endpoint = all(local_config.get(k) == config.get(k) for k in endpoint)
+                        config.pop('sync_requires_connection', None)
+                        if same_endpoint and local_config.get('sync_requires_connection'):
+                            config['sync_requires_connection'] = True
+                        if same_endpoint and local_config.get('password'):
+                            config['password'] = local_config['password']
+                        elif table == 'saved_connections' or config.get('host'):
+                            config['password'] = cipher().encrypt(b'').decode()
+                            config['sync_requires_connection'] = True
                         item['config'] = json.dumps(config, ensure_ascii=False)
                     for name in RUN_STATE.get(table, ()):
                         if name in item:
@@ -226,7 +302,11 @@ def replace_backup(zip_path: str) -> dict:
                 for table, _, _ in reversed(plan):
                     db.execute(f'delete from main.{table}' + (' where not is_current' if table == 'directory_users' else ''))
                 for table, shared, rows in plan:
+                    if table == 'experiment_results':
+                        counts[table] = copy_results(db, shared)
+                        continue
                     db.executemany(f'insert into main.{table} ({", ".join(shared)}) values ({", ".join("?" for _ in shared)})', rows)
+                validate_current_links(db)
                 if 'deleted_resources' in backup_tables and 'deleted_resources' in local_tables:
                     db.execute('insert or ignore into main.deleted_resources (id, kind, deleted_at) select id, kind, deleted_at from backup.deleted_resources')
                 removed = [(value, 'dataset') for value in old_datasets] + [(value, 'report') for value in old_reports]
@@ -244,7 +324,8 @@ def replace_backup(zip_path: str) -> dict:
     finally:
         if archive:
             archive.close()
-        Path(db_copy).unlink(missing_ok=True)
+        if merged_db is None:
+            Path(db_copy).unlink(missing_ok=True)
     # Files follow the database: removed resources lose their files, renamed manifests lose the old name.
     for dataset_id in old_datasets - set(datasets):
         shutil.rmtree(dataset_dir(dataset_id), ignore_errors=True)
@@ -304,6 +385,9 @@ def merge_backup(zip_path: str, replace_settings: bool = True, newer_versions: b
                 if table not in backup_tables:
                     continue
                 shared = [name for name in columns(db, 'main', table) if name in columns(db, 'backup', table)]
+                if table == 'experiment_results':
+                    plan.append((table, shared, []))
+                    continue
                 key = PRIMARY_KEYS.get(table, 'id')
                 existing = {row[0] for row in db.execute(f'select {key} from main.{table}')}
                 versions = dict(db.execute(f'select {key}, version from main.{table}').fetchall()) if newer_versions and table in VERSIONED_TABLES else {}
@@ -311,15 +395,21 @@ def merge_backup(zip_path: str, replace_settings: bool = True, newer_versions: b
                 unique = UNIQUE_NAMES.get(table)
                 taken = {row[0]: row[1] for row in db.execute(f'select {unique}, {key} from main.{table}')} if unique else {}
                 rows = []
-                for row in db.execute(f'select {", ".join(shared)} from backup.{table}').fetchall():
+                for row in db.execute(f'select {", ".join(shared)} from backup.{table}'):
                     item = dict(zip(shared, row))
                     owner = item.get(DELETED_KEYS.get(table, ''))
+                    if table == 'chart_comments' and owner == 'experiments':
+                        owner = item.get('chart_id')
                     if owner in deleted:
                         if skip_deleted:
                             continue
                         restored.append(owner)
                     if item[key] in existing:
                         if item[key] in versions and (item.get('version') or 0) > (versions[item[key]] or 0):
+                            if table == 'experiments':
+                                local_doc, lease, until = db.execute('SELECT document, lease_token, lease_until FROM main.experiments WHERE id=?', (item[key],)).fetchone()
+                                item['document'] = local_experiment_channels(item['document'], local_doc)
+                                item['lease_token'], item['lease_until'] = lease, until
                             newer.append(tuple(item[name] for name in shared if name != key) + (item[key],))
                         continue
                     if table == 'directory_users' and item.get('is_current'):
@@ -328,10 +418,14 @@ def merge_backup(zip_path: str, replace_settings: bool = True, newer_versions: b
                         remap[item[key]] = taken[item[unique]]
                         continue
                     item = {name: rewrite(value) for name, value in item.items()}
-                    if table in ('saved_connections', 'dynamic_sources') and isinstance(item.get('config'), str):
+                    if table == 'experiments':
+                        item['document'] = local_experiment_channels(item['document'])
+                    if table in PASSWORD_TABLES and isinstance(item.get('config'), str):
                         config = json.loads(item['config'])
-                        if 'password' not in config and (table == 'saved_connections' or config.get('host')):
+                        config.pop('password', None)
+                        if table == 'saved_connections' or config.get('host'):
                             config['password'] = cipher().encrypt(b'').decode()  # passwords are never exported
+                            config['sync_requires_connection'] = True
                         item['config'] = json.dumps(config, ensure_ascii=False)
                     if 'lease_until' in item:
                         item['lease_until'], item['lease_token'] = None, None
@@ -356,10 +450,14 @@ def merge_backup(zip_path: str, replace_settings: bool = True, newer_versions: b
                 counts[LABELS.get(table, table)] = len(rows)
             with db:
                 for table, shared, rows in plan:
+                    if table == 'experiment_results':
+                        counts[table] = copy_results(db, shared, merge=True, skip_deleted=skip_deleted)
+                        continue
                     db.executemany(f'insert into main.{table} ({", ".join(shared)}) values ({", ".join("?" for _ in shared)})', rows)
                 for table, names_, rows in updates:
                     db.executemany(f'update main.{table} set {", ".join(name + " = ?" for name in names_)} where {PRIMARY_KEYS.get(table, "id")} = ?', rows)
                     counts[LABELS.get(table, table) + '_updated'] = len(rows)
+                validate_current_links(db)
                 if restored:
                     db.executemany('delete from main.deleted_resources where id = ?', [(value,) for value in set(restored)])
                 # Settings are replaced: the profile row.

@@ -2,13 +2,13 @@
 import ast
 import re
 
-def compile_expression(expression: str, fields: set[str]) -> str:
+def compile_expression(expression: str, fields: set[str], *, resolve=None) -> str:
     identifiers = {}
     def replace(match):
         name = match.group(1)
         if name not in fields: raise ValueError('Unknown calculated field: ' + name)
         key = f'_field{len(identifiers)}'
-        identifiers[key] = '"' + name.replace('"', '""') + '"'
+        identifiers[key] = resolve(name) if resolve else '"' + name.replace('"', '""') + '"'
         return key
     source = re.sub(r'\[([^\]]+)\]', replace, expression)
     def compile_node(node):

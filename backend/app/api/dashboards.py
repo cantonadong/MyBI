@@ -6,9 +6,10 @@ from datetime import datetime, timezone
 from getpass import getuser
 from contextlib import ExitStack
 from ..db import SessionLocal
-from ..models import Dashboard, PublishedDashboard, ChartComment, UserProfile, DynamicSource, new_id, remember_deleted
+from ..experiments.models import Experiment, ExperimentPermission
+from ..models import ResourceIdentity, Dashboard, PublishedDashboard, ChartComment, UserProfile, DynamicSource, new_id, remember_deleted
 from .datasets import get_pair, dataset_payload
-from ..storage import write_report, rollback_files, resource_metadata, report_path
+from ..storage import identity_metadata, write_report, rollback_files, resource_metadata, report_path
 from ..folder_sync import synchronize_folders
 from ..settings import settings
 
@@ -104,6 +105,21 @@ def publish_dashboard(dashboard_id: str, body: PublishDashboard):
         # Folders stay editor-only; the published page only needs which tab owns a dataset (tab-scoped annotations).
         document['datasetOwners'] = {dataset_id: folder['id'] for folder in item.document.get('datasetFolders') or [] for dataset_id in folder.get('datasetIds') or []}
         document['datasets'] = publication_datasets(document)
+        from ..experiments.api import tile_payload
+        frozen = {}
+        charts = []
+        for chart in document.get('charts', []):
+            config = dict(chart.get('config') or {})
+            config.pop('experimentSnapshot', None)
+            if config.get('type') == 'experiment' and config.get('experimentId') and config.get('freezeExperiment'):
+                key = config['experimentId']
+                if key not in frozen:
+                    frozen[key] = tile_payload(key)
+            charts.append({**chart, 'config': config} if 'config' in chart else chart)
+        document.pop('experimentSnapshots', None)
+        if frozen:
+            document['experimentSnapshots'] = frozen
+        document['charts'] = charts
         published = session.get(PublishedDashboard, dashboard_id)
         if not published:
             published = PublishedDashboard(id=dashboard_id)
@@ -140,6 +156,25 @@ def get_published(dashboard_id: str):
         ids = set(publication_dataset_ids(item.document))
         document = {**item.document, 'datasets': [dataset_payload(*get_pair(source['id'])) if session.get(DynamicSource, source.get('id')) else source for source in item.document.get('datasets', []) if source.get('id') in ids]}
         document.pop('datasetFolders', None)
+        snapshots = document.pop('experimentSnapshots', {})
+        configs = [chart.get('config') or {} for chart in document.get('charts', [])]
+        frozen_ids = {cfg.get('experimentId') for cfg in configs
+                      if (cfg.get('freezeExperiment') or 'experimentSnapshot' in cfg) and isinstance(cfg.get('experimentId'), str)}
+        visible = set()
+        if frozen_ids:
+            permissions = (select(Experiment.id, ExperimentPermission.user_ids, ExperimentPermission.role_ids)
+                           .outerjoin(ExperimentPermission, ExperimentPermission.id == Experiment.id)
+                           .where(Experiment.id.in_(frozen_ids)))
+            visible = {key for key, users, roles in session.execute(permissions) if not users and not roles}
+        for chart in document.get('charts', []):
+            config = chart.get('config') or {}
+            if config.get('freezeExperiment') and 'experimentSnapshot' not in config:
+                config['experimentSnapshot'] = snapshots.get(config.get('experimentId'))
+            if 'experimentSnapshot' in config:
+                key = config.get('experimentId')
+                snapshot = config['experimentSnapshot']
+                if key not in visible or not isinstance(snapshot, dict) or snapshot.get('id') != key:
+                    config['experimentSnapshot'] = None
         return {'id': item.id, 'name': item.name, 'document': document, 'theme': item.theme}
 
 
@@ -181,7 +216,10 @@ def add_comment(dashboard_id: str, chart_id: str, body: AddComment):
         report = session.get(Dashboard, dashboard_id)
         published = session.get(PublishedDashboard, dashboard_id)
         charts = (report.document.get('charts', []) if report else []) + (published.document.get('charts', []) if published else [])
-        if not any(chart['id'] == chart_id for chart in charts):
+        if dashboard_id == 'experiments':
+            if not session.get(Experiment, chart_id):
+                raise HTTPException(404, '实验不存在')
+        elif not any(chart['id'] == chart_id for chart in charts):
             raise HTTPException(404, 'Chart not found')
         profile = session.get(UserProfile, 1)
         session.add(ChartComment(dashboard_id=dashboard_id, chart_id=chart_id, author=profile.display_name if profile else getuser(), avatar=profile.avatar if profile else '', content=content))
@@ -209,9 +247,23 @@ def saved_document(document, owner=None):
     return {**document, '_mybi': {'owner': owner or getuser(), 'updated_at': datetime.now(timezone.utc).isoformat()}}
 
 @router.get('')
-def list_dashboards():
+def list_dashboards(compact: bool = False):
     synchronize_folders()
     with SessionLocal() as session:
+        if compact:
+            query = (select(Dashboard.id, Dashboard.name, Dashboard.document['_mybi'], Dashboard.document['tabs'],
+                            ResourceIdentity, PublishedDashboard.id)
+                     .select_from(Dashboard)
+                     .outerjoin(ResourceIdentity, (ResourceIdentity.kind == 'report') & (ResourceIdentity.resource_id == Dashboard.id))
+                     .outerjoin(PublishedDashboard, PublishedDashboard.id == Dashboard.id))
+            items = []
+            for key, name, info, tabs, identity, published in session.execute(query):
+                meta = identity_metadata(identity) if identity else resource_metadata('report', key, session)
+                info = info or {}
+                items.append({**meta, 'id': key, 'name': name, 'pages': len(tabs or [None]), 'published': published is not None,
+                              'owner': info.get('owner') or meta['owner'], 'updated_at': info.get('updated_at') or meta['updated_at'],
+                              'storage_path': f"reports/{meta['fingerprint']}.json"})
+            return sorted(items, key=lambda item: item['updated_at'] or '', reverse=True)
         return sorted([payload(item) for item in session.scalars(select(Dashboard))], key=lambda item: item['updated_at'] or '', reverse=True)
 
 @router.post('', status_code=201)

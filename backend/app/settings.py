@@ -14,6 +14,7 @@ class Settings:
     query_timeout_seconds: int = int(os.getenv('QUERY_TIMEOUT_SECONDS', '30'))
     max_concurrent_queries: int = int(os.getenv('MAX_CONCURRENT_QUERIES', '2'))
     dataset_root: Path = Path(os.getenv('DATASET_ROOT', str(PROJECT_ROOT / 'datasets')))
+    experiment_root: Path = Path(os.getenv('EXPERIMENT_ROOT', str(PROJECT_ROOT / 'experiments')))
     report_root: Path = Path(os.getenv('REPORT_ROOT', str(PROJECT_ROOT / 'reports')))
     secret_key_file: Path = Path(os.getenv('SECRET_KEY_FILE', str(PROJECT_ROOT / 'data/secret.key')))
     dynamic_max_rows: int = int(os.getenv('DYNAMIC_MAX_ROWS', '1000000'))

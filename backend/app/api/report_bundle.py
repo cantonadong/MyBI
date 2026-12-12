@@ -2,15 +2,18 @@
 import io
 import json
 import re
+import shutil
+import tempfile
 import threading
 import zipfile
 from contextlib import ExitStack
+from pathlib import Path
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import pyarrow.parquet as pq
-from fastapi import APIRouter, File, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -20,7 +23,7 @@ from ..models import Dashboard, Dataset, DatasetSnapshot, DynamicSource, SavedCo
 from ..settings import settings
 from ..storage import dataset_dir, dataset_manifest_path, rollback_files, write_dataset
 from .dashboards import SaveDashboard, create_dashboard
-from .datasets import get_pair, snapshot_path
+from .datasets import DerivedMetric, get_pair, snapshot_path
 
 router = APIRouter(prefix='/api/dashboards')
 FORMAT = 'mybi-report'
@@ -55,8 +58,9 @@ def export_sql(report_id: str):
         ids = dataset_ids(document)
         sources = {item.dataset_id: dict(item.config) for item in session.scalars(select(DynamicSource).where(DynamicSource.dataset_id.in_(ids)))} if ids else {}
         names = {item.id: item.name for item in session.scalars(select(Dataset).where(Dataset.id.in_(ids)))} if ids else {}
-        tasks = {item.id: {'name': item.name, 'sql': (item.config or {}).get('sql', ''), 'position': item.position} for item in report_tasks(session, report_id)}
-        feeders = children_of(report_tasks(session, report_id))
+        linked = report_tasks(session, report_id)
+        tasks = {item.id: {'name': item.name, 'sql': (item.config or {}).get('sql', ''), 'position': item.position} for item in linked}
+        feeders = children_of(linked)
 
     def own_sql(config: dict) -> str:
         if config.get('sql'):
@@ -128,28 +132,34 @@ def export_sql(report_id: str):
     return Response(buffer.getvalue(), media_type='application/zip', headers={'Content-Disposition': f"attachment; filename=\"report-sql.zip\"; filename*=UTF-8''{filename}"})
 
 
+def export_path():
+    with tempfile.TemporaryDirectory() as folder:
+        yield Path(folder) / 'report.zip'
+
+
 @router.post('/export')
-def export_report(body: ExportReport):
+def export_report(body: ExportReport, path_out: Path = Depends(export_path)):
     document = {key: value for key, value in body.document.items() if key != '_mybi'}
     entries = []
-    # shortcut: the zip is built in memory; stream it from a temp file if reports with very large static datasets appear.
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for source_id in dataset_ids(document):
-            try:
-                dataset, snapshot = get_pair(source_id)
-            except HTTPException as error:
-                if error.status_code in (404, 410):
-                    continue
-                raise
-            with SessionLocal() as session:
-                source = session.get(DynamicSource, source_id)
-                connection = session.get(SavedConnection, source.config['connection_id']) if source and source.config.get('connection_id') else None
+    ids = dataset_ids(document)
+    with SessionLocal() as session:
+        query = (select(Dataset.id, Dataset.name, DatasetSnapshot, DynamicSource, SavedConnection.name)
+                 .select_from(Dataset)
+                 .join(DatasetSnapshot, Dataset.current_snapshot_id == DatasetSnapshot.id)
+                 .outerjoin(DynamicSource, DynamicSource.dataset_id == Dataset.id)
+                 .outerjoin(SavedConnection, SavedConnection.id == DynamicSource.config['connection_id'].as_string())
+                 .where(Dataset.id.in_(ids), DatasetSnapshot.status == 'SUCCEEDED'))
+        records = {key: (name, snapshot, source, connection) for key, name, snapshot, source, connection in session.execute(query)}
+    with zipfile.ZipFile(path_out, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        for source_id in ids:
+            if source_id not in records:
+                continue
+            name, snapshot, source, connection = records[source_id]
             path = snapshot_path(snapshot)
-            entry = {'id': source_id, 'name': dataset.name, 'schema': snapshot.schema_json, 'kind': 'dynamic' if source else 'static'}
+            entry = {'id': source_id, 'name': name, 'schema': snapshot.schema_json, 'kind': 'dynamic' if source else 'static'}
             if source:
                 # Settings only, never the password; the data is fetched again after import.
-                entry['dynamic'] = {'config': {key: value for key, value in source.config.items() if key != 'password'}, 'schedule': source.schedule, 'connection_name': connection.name if connection else None}
+                entry['dynamic'] = {'config': {key: value for key, value in source.config.items() if key != 'password'}, 'schedule': source.schedule, 'connection_name': connection}
                 table = pq.read_schema(path).empty_table()
                 data = io.BytesIO(); pq.write_table(table, data)
                 archive.writestr(f'datasets/{source_id}.parquet', data.getvalue())
@@ -158,21 +168,23 @@ def export_report(body: ExportReport):
             entries.append(entry)
         archive.writestr('report.json', json.dumps({'format': FORMAT, 'version': 1, 'name': body.name, 'document': document, 'datasets': entries}, ensure_ascii=False, indent=2))
     filename = quote(f'{body.name}.zip')
-    return Response(buffer.getvalue(), media_type='application/zip', headers={'Content-Disposition': f"attachment; filename=\"report.zip\"; filename*=UTF-8''{filename}"})
+    return FileResponse(path_out, media_type='application/zip', headers={'Content-Disposition': f"attachment; filename=\"report.zip\"; filename*=UTF-8''{filename}"})
 
 
-def create_dataset(name: str, table, schema: list, on_create=None) -> str:
+def create_dataset(name: str, parquet, schema: list, on_create=None) -> str:
     identity, snapshot_id = str(uuid4()), str(uuid4())
     root = dataset_dir(identity) / 'snapshots'
     root.mkdir(parents=True, exist_ok=True)
     candidate, published = root / f'.{snapshot_id}.parquet.tmp', root / f'{snapshot_id}.parquet'
     try:
-        pq.write_table(table, candidate)
+        with pq.ParquetWriter(candidate, parquet.schema_arrow) as writer:
+            for batch in parquet.iter_batches():
+                writer.write_batch(batch)
         candidate.replace(published)
         with ExitStack() as files, SessionLocal.begin() as session:
             dataset = Dataset(id=identity, name=name)
             session.add(dataset); session.flush()
-            session.add(DatasetSnapshot(id=snapshot_id, dataset_id=identity, schema_json=schema, row_count=table.num_rows, storage_uri=str(published.resolve())))
+            session.add(DatasetSnapshot(id=snapshot_id, dataset_id=identity, schema_json=schema, row_count=parquet.metadata.num_rows, storage_uri=str(published.resolve())))
             session.flush()
             dataset.current_snapshot_id = snapshot_id
             files.enter_context(rollback_files([dataset_manifest_path(identity, session)]))
@@ -193,27 +205,46 @@ def refresh_quietly(dataset_id: str):
 
 
 @router.post('/import', status_code=201)
-async def import_report(file: UploadFile = File(...)):
-    content = await file.read(settings.max_upload_bytes + 1)
-    if len(content) > settings.max_upload_bytes:
+def import_report(file: UploadFile = File(...)):
+    if file.file.seek(0, io.SEEK_END) > settings.max_upload_bytes:
         raise HTTPException(413, '文件过大')
     try:
-        archive = zipfile.ZipFile(io.BytesIO(content))
+        with zipfile.ZipFile(file.file) as archive:
+            return import_archive(archive, file.filename)
+    except zipfile.BadZipFile:
+        raise HTTPException(422, '不是有效的 MyBI 报表导出文件') from None
+
+
+def import_archive(archive, filename):
+    try:
         bundle = json.loads(archive.read('report.json'))
     except (zipfile.BadZipFile, KeyError, ValueError):
         raise HTTPException(422, '不是有效的 MyBI 报表导出文件') from None
-    if bundle.get('format') != FORMAT or not isinstance(bundle.get('document'), dict) or not isinstance(bundle.get('datasets'), list):
+    if not isinstance(bundle, dict) or bundle.get('format') != FORMAT or not isinstance(bundle.get('document'), dict) or not isinstance(bundle.get('datasets'), list):
         raise HTTPException(422, '不是有效的 MyBI 报表导出文件')
     ids, warnings, refreshes = {}, [], []
-    for entry in bundle['datasets']:
+    entries = bundle['datasets']
+    if any(not isinstance(entry, dict) or not isinstance(entry.get('schema'), list)
+           or not entry['schema'] or not all(isinstance(f, dict) for f in entry['schema']) for entry in entries):
+        raise HTTPException(422, '导出文件中的数据集已损坏')
+    for entry in sorted(entries, key=lambda item: 'derived' in item['schema'][-1]):
         try:
             old_id = str(UUID(str(entry['id'])))
-            table = pq.read_table(io.BytesIO(archive.read(f'datasets/{old_id}.parquet')))
             schema, name = entry['schema'], str(entry['name'])[:255]
         except (KeyError, ValueError, TypeError, OSError):
             raise HTTPException(422, '导出文件中的数据集已损坏') from None
-        if not isinstance(schema, list) or [field.get('name') for field in schema] != table.column_names:
-            raise HTTPException(422, '导出文件中的数据集已损坏')
+        if 'derived' in schema[-1]:
+            definition = schema[-1].pop('derived')
+            try:
+                spec = DerivedMetric.model_validate({**definition, 'name': name})
+            except (ValueError, TypeError):
+                raise HTTPException(422, '衍生指标配置无效') from None
+            if spec.a.id in ids and spec.b.id in ids:
+                spec.a.id, spec.b.id = ids[spec.a.id], ids[spec.b.id]
+                # The newly imported sources have new snapshots. Require a fresh calculation.
+                schema[-1]['derived'] = spec.model_dump(exclude={'name', 'dataset_id', 'version'})
+            else:
+                warnings.append({'dataset': name, 'code': 'derived_snapshot_only'})
         on_create = None
         if entry.get('kind') == 'dynamic':
             dynamic = entry.get('dynamic') or {}
@@ -233,14 +264,36 @@ async def import_report(file: UploadFile = File(...)):
             if not config.get('connection_id'):
                 warnings.append({'dataset': name, 'code': 'password_required'})
             on_create = lambda session, dataset_id, config=config, schedule=schedule: session.add(DynamicSource(dataset_id=dataset_id, config=config, schedule=schedule, next_run_at=next_run(schedule)))
-        new_id = create_dataset(name, table, schema, on_create)
+        with tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as data:
+            try:
+                with archive.open(f'datasets/{old_id}.parquet') as source:
+                    shutil.copyfileobj(source, data)
+                data.seek(0)
+                with pq.ParquetFile(data) as parquet:
+                    if [field.get('name') for field in schema] != parquet.schema_arrow.names:
+                        raise HTTPException(422, '导出文件中的数据集已损坏')
+                    new_id = create_dataset(name, parquet, schema, on_create)
+            except (KeyError, ValueError, TypeError, OSError) as error:
+                if isinstance(error, OSError) and error.errno is not None:
+                    raise
+                raise HTTPException(422, '导出文件中的数据集已损坏') from None
         ids[old_id] = new_id
         if entry.get('kind') == 'dynamic':
             refreshes.append(new_id)
     text = json.dumps(bundle['document'], ensure_ascii=False)
     for old_id, new_id in ids.items():
         text = text.replace(old_id, new_id)
-    report = create_dashboard(SaveDashboard(name=str(bundle.get('name') or file.filename or 'Report')[:255], document=json.loads(text)))
+    document = json.loads(text)
+    for dataset in document.get('datasets', []):
+        if isinstance(dataset, dict) and dataset.get('derived') and dataset.get('id') in ids.values():
+            item, snapshot = get_pair(dataset['id'])
+            dataset.update(snapshot_id=snapshot.id, version=item.version)
+            if 'derived' in snapshot.schema_json[-1]:
+                dataset['derived'] = snapshot.schema_json[-1]['derived']
+            else:
+                dataset.pop('derived')
+                dataset['import_method'] = 'upload'
+    report = create_dashboard(SaveDashboard(name=str(bundle.get('name') or filename or 'Report')[:255], document=document))
     for dataset_id in refreshes:
         threading.Thread(target=refresh_quietly, args=(dataset_id,), daemon=True).start()
     return {**report, 'import_warnings': warnings}

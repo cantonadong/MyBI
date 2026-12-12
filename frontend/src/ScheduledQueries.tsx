@@ -23,7 +23,7 @@ type Task = RunState & Links & { id?: string; local_id?: number; name: string; c
 type ReportSchedule = RunState & Links & { id: string; local_id: number; name: string; schedule: Schedule };
 type Row = { kind: 'task'; task: Task } | { kind: 'report'; report: ReportSchedule };
 // Upstream/downstream graph node: a scheduled task or a report refresh schedule.
-type LinkNode = Links & { id: string; local_id?: number; name: string; kind: 'task' | 'report' };
+type LinkNode = Links & { id: string; local_id?: number; name: string; kind: 'task' | 'report' | 'experiment' };
 const initial = (): Task => ({ name: '', connection_id: '', mode: 'sql', sql: '', schedule: { enabled: true, time: defaultScheduleTime(), timezone: localTimeZone() }, depends_on: [], downstream: [] });
 const body = (task: Task, links = false) => ({ name: task.name, connection_id: task.connection_id, mode: 'sql', sql: task.sql, schedule: task.schedule, depends_on: task.depends_on ?? [], ...(links ? { downstream: task.downstream ?? [] } : {}) });
 const nodeLabel = (node: LinkNode) => `${node.local_id ?? '—'} ${node.name}`;
@@ -34,12 +34,12 @@ function EnableSwitch({ checked, disabled, label, onChange }: { checked: boolean
 }
 
 // Upstream or downstream list: add tasks or reports by ID or name, remove them, and open an item's own upstream.
-type KindFilter = 'all' | 'report' | 'task';
+type KindFilter = 'all' | LinkNode['kind'];
 
 function LinkList({ title, hint, value, onChange, nodes, exclude, kindFilter }: { title: string; hint: string; value: string[]; onChange: (value: string[]) => void; nodes: LinkNode[]; exclude: string[]; kindFilter: KindFilter }) {
   const [inspect, setInspect] = useState('');
   const byId = new Map(nodes.map(node => [node.id, node]));
-  const kind = (node: LinkNode) => t(node.kind === 'task' ? '定时任务' : '报表');
+  const kind = (node: LinkNode) => t(node.kind === 'task' ? '定时任务' : node.kind === 'experiment' ? '实验' : '报表');
   const options = nodes.filter(node => !value.includes(node.id) && !exclude.includes(node.id) && (kindFilter === 'all' || node.kind === kindFilter))
     .map(node => ({ value: node.id, label: `${nodeLabel(node)} · ${kind(node)}`, search: String(node.local_id ?? '') }));
   return <div className="scheduled-depends link-list">
@@ -50,7 +50,7 @@ function LinkList({ title, hint, value, onChange, nodes, exclude, kindFilter }: 
       const upstream = node.depends_on.map(value => byId.get(value)).filter(Boolean) as LinkNode[];
       return <li key={id}>
         <div className="link-item">
-          <span className="link-kind">{kind(node)}</span>
+          <span className="link-kind">{node.kind === 'experiment' && <Icon name="experiment" size={14} />}{kind(node)}</span>
           <span className="link-name" title={nodeLabel(node)}>{nodeLabel(node)}</span>
           {upstream.length > 0 && <button type="button" className="access-tag link-upstream" aria-expanded={inspect === id} onClick={() => setInspect(inspect === id ? '' : id)}>{t('上游')}</button>}
           <button type="button" className="link-remove" aria-label={t('移除 {0}', node.name)} title={t('移除 {0}', node.name)} onClick={() => onChange(value.filter(item => item !== id))}><Icon name="close" /></button>
@@ -67,7 +67,7 @@ function LinksEditor({ links, onChange, nodes, self }: { links: Links; onChange:
   // Type switch above both lists: narrows their drop-down choices and search results (全部 by default).
   const [kindFilter, setKindFilter] = useState<KindFilter>('all');
   return <>
-    <div className="link-type-switch" role="group" aria-label={t('类型')}>{(['all', 'report', 'task'] as const).map(kind => <button key={kind} type="button" aria-pressed={kindFilter === kind} onClick={() => setKindFilter(kind)}>{t(kind === 'all' ? '全部' : kind === 'report' ? '报表' : '定时任务')}</button>)}</div>
+    <div className="link-type-switch" role="group" aria-label={t('类型')}>{(['all', 'report', 'task', 'experiment'] as const).map(kind => <button key={kind} type="button" aria-pressed={kindFilter === kind} onClick={() => setKindFilter(kind)}>{t(kind === 'all' ? '全部' : kind === 'report' ? '报表' : kind === 'experiment' ? '实验' : '定时任务')}</button>)}</div>
     <LinkList title={t('上游')} hint={t('到执行时间后，等上游全部成功完成再自动运行')} value={links.depends_on ?? []} exclude={[...skip, ...links.downstream ?? []]} nodes={nodes} kindFilter={kindFilter} onChange={depends_on => onChange({ ...links, depends_on })} />
     <LinkList title={t('下游')} hint={t('本任务成功完成后，下游到执行时间才会运行')} value={links.downstream ?? []} exclude={[...skip, ...links.depends_on ?? []]} nodes={nodes} kindFilter={kindFilter} onChange={downstream => onChange({ ...links, downstream })} />
   </>;
@@ -89,12 +89,13 @@ function LinkCell({ ids, nodes, title }: { ids: string[]; nodes: LinkNode[]; tit
   const open = () => { if (place) { setPlace(null); return; } const rect = button.current!.getBoundingClientRect(); setPlace({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 288)), top: rect.bottom + 4 }); };
   return <>
     <button ref={button} type="button" className="link-cell" aria-expanded={!!place} title={items.map(item => item.name).join(', ')} onClick={open}>{items.length === 1 ? items[0].name : t('{0} 个', items.length)}</button>
-    {place && <div ref={panel} className="link-popover" role="dialog" aria-label={title} style={{ left: place.left, top: place.top }}><strong>{title}</strong><ul>{items.map(item => <li key={item.id}><span className="link-kind">{t(item.kind === 'task' ? '定时任务' : '报表')}</span><span className="link-name">{item.name}</span></li>)}</ul></div>}
+    {place && <div ref={panel} className="link-popover" role="dialog" aria-label={title} style={{ left: place.left, top: place.top }}><strong>{title}</strong><ul>{items.map(item => <li key={item.id}><span className="link-kind">{item.kind === 'experiment' && <Icon name="experiment" size={14} />}{t(item.kind === 'task' ? '定时任务' : item.kind === 'experiment' ? '实验' : '报表')}</span><span className="link-name">{item.name}</span></li>)}</ul></div>}
   </>;
 }
 
 export function ScheduledQueries({ onMessage, onOpenReport }: { onMessage: (text: string) => void; onOpenReport: (reportId: string) => void }) {
   useLanguage();
+  const [experiments, setExperiments] = useState<LinkNode[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]), [reports, setReports] = useState<ReportSchedule[]>([]), [connections, setConnections] = useState<{ id: string; name: string; redshift: boolean }[]>([]);
   const [form, setForm] = useState<Task | null>(null), [busy, setBusy] = useState(''), [error, setError] = useState(''), [requestedPage, setPage] = useState(0);
   const [now, setNow] = useState(Date.now());
@@ -103,14 +104,15 @@ export function ScheduledQueries({ onMessage, onOpenReport }: { onMessage: (text
   const rows: Row[] = [...tasks.map(task => ({ kind: 'task' as const, task })), ...reports.map(report => ({ kind: 'report' as const, report }))];
   const page = Math.min(requestedPage, Math.max(0, Math.ceil(rows.length / 10) - 1));
   const pageRows = rows.slice(page * 10, (page + 1) * 10);
-  const reload = () => Promise.all([api('/scheduled-queries').then(setTasks), api('/scheduled-queries/reports').then(setReports)]).catch(error => setError(error.message));
+  const reload = () => Promise.all([api('/scheduled-queries').then(setTasks), api('/scheduled-queries/reports').then(setReports), api('/scheduled-queries/experiments').then(setExperiments)]).catch(error => setError(error.message));
   useEffect(() => { void reload(); api('/connections').then(setConnections).catch(error => setError(error.message)); }, []);
   // Runs execute on the server in the background; while any is running, tick the elapsed time and poll for the result.
   const running = tasks.some(task => task.running) || reports.some(report => report.running);
   useEffect(() => {
     if (!running) return;
-    const tick = window.setInterval(() => setNow(Date.now()), 1000);
-    const poll = window.setInterval(() => void reload(), 2000);
+    let polling = false;
+    const tick = window.setInterval(() => { if (!document.hidden) setNow(Date.now()); }, 1000);
+    const poll = window.setInterval(() => { if (!document.hidden && !polling) { polling = true; void reload().finally(() => { polling = false; }); } }, 2000);
     return () => { window.clearInterval(tick); window.clearInterval(poll); };
   }, [running]);
   const replace = (task: Task) => setTasks(previous => previous.some(item => item.id === task.id) ? previous.map(item => item.id === task.id ? task : item) : [...previous, task]);
@@ -121,7 +123,7 @@ export function ScheduledQueries({ onMessage, onOpenReport }: { onMessage: (text
   };
   // Saving links can change other tasks' and reports' upstream lists, so the whole list reloads.
   const save = () => act('save', async () => { replace(await api(form!.id ? `/scheduled-queries/${form!.id}` : '/scheduled-queries', { ...json(body(form!, true)), method: form!.id ? 'PUT' : 'POST' })); await reload(); setForm(null); onMessage(t('已保存')); });
-  const nodes: LinkNode[] = [...tasks.filter(task => task.id).map(task => ({ ...task, id: task.id!, kind: 'task' as const })), ...reports.map(report => ({ ...report, kind: 'report' as const }))];
+  const nodes: LinkNode[] = [...tasks.filter(task => task.id).map(task => ({ ...task, id: task.id!, kind: 'task' as const })), ...reports.map(report => ({ ...report, kind: 'report' as const })), ...experiments];
   // Batch selection covers tasks and report schedules (ids do not overlap): 执行 / 终止 apply to both, 删除 to tasks.
   const rowIds = [...tasks.flatMap(task => task.id ? [task.id] : []), ...reports.map(report => report.id)];
   const selection = useSelection(rowIds);

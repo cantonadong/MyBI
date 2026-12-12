@@ -12,7 +12,7 @@ import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import { ChartView } from './charts/ChartView';
 import { formatBaseline } from './fieldDisplay';
-import { baselineAxisCharts, chartRegistry, ChartConfig, ChartType } from './charts/registry';
+import { baselineAxisCharts, chartRegistry, ChartConfig, ChartType, noDataTypes } from './charts/registry';
 import { api, tabTitle, publicReportAccess, offlineExport, portalId, fieldTypeIssues, controlFilters, filterMatchesChart, followedFilterIds, nextFilterTitle, nextMetricConfig, normalizeDocument, closeVacatedRows, arrangeAfterChange, minCols, snapFilterWidth, fitFilterColumns, ROW_HEIGHT, ROW_GAP, ROW_UNIT, MIN_CHART_ROWS, MIN_FILTER_ROWS, minWidth, FILTER_DEFAULT_ROWS, chartTitle, chartSort, Dataset, Document, SavedReport, Filter, json, Tile, gridFor, findGridSpace, insertGridTile, moveGridTile, liftIntoFreedRows, pushGridTiles, placeInRowGap, InsertSide } from './dashboard';
 import { AnnotationImport, AnnotationRole } from './AnnotationImport';
 import type { Annotation, AnnotationFields, ExportPayload } from './dashboard';
@@ -32,6 +32,9 @@ import { CommentsPanel } from './CommentsPanel';
 import { DynamicSource, executionError, queryDuration, DynamicSourceConfig, DynamicSourcePreview, DynamicSourceCache } from './DynamicSource';
 import { ConnectionsSettings } from './ConnectionsSettings';
 import { ScheduledQueries } from './ScheduledQueries';
+import { NavigationRail, settingsItems } from './NavigationRail';
+import { ExperimentsPage } from './experiments/ExperimentsPage';
+import { ExperimentAnnotationSettings, ExperimentProperties, ExperimentTile, useExperimentAnnotations } from './experiments/CanvasTile';
 import { PermissionsPage, PortalsPage, RolesPage, UsersPage } from './AccessPages';
 import { TimezoneSelect } from './TimezoneSelect';
 import { DatasetManager } from './DatasetManager';
@@ -57,8 +60,8 @@ function nameWithTime(name: string, date = new Date()) {
   return `${name} ${pad(date.getMonth() + 1)}${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 // Left-menu modules shown as list pages (same layout as Datasets).
-type ModulePanel = 'scheduled' | 'portals' | 'users' | 'roles' | 'permissions';
-const modulePaths: Record<ModulePanel, string> = { scheduled: '/scheduled-queries', portals: '/portals', users: '/users', roles: '/roles', permissions: '/permissions' };
+type ModulePanel = 'scheduled' | 'experiments' | 'portals' | 'users' | 'roles' | 'permissions';
+const modulePaths: Record<ModulePanel, string> = { scheduled: '/scheduled-queries', experiments: '/experiments', portals: '/portals', users: '/users', roles: '/roles', permissions: '/permissions' };
 const moduleLabels = { portals: 'Portal', users: '用户管理', roles: '角色管理', permissions: '权限管理' } as const;
 type PortalInfo = { id: string; name: string; reports: { id: string; name: string }[] };
 // Default names count within the current report only: 数据集1, 2… or 标注1, 2… for annotation datasets.
@@ -114,12 +117,33 @@ function navigateTo(path: string, replace = false) {
 }
 
 
-type ChartResult = { rows: Record<string, unknown>[]; data_as_of?: string; config?: ChartConfig };
-// Recent chart query results by dataset version + request; bounded so long sessions don't grow without limit.
-const chartResults = new Map<string, ChartResult>();
-function rememberChartResult(key: string, value: ChartResult) {
-  chartResults.delete(key); chartResults.set(key, value);
-  while (chartResults.size > 300) chartResults.delete(chartResults.keys().next().value!);
+type QueryRows = { rows: Record<string, unknown>[]; data_as_of?: string; legend_order?: ChartConfig['legendOrder'] };
+type ChartResult = QueryRows & { config?: ChartConfig };
+// Share query data, never another chart's display configuration or map geometry.
+const chartResults = new Map<string, QueryRows>();
+const chartRequests = new Map<string, Promise<QueryRows>>();
+const cellCount = (data: QueryRows) => data.rows.length * Object.keys(data.rows[0] || {}).length;
+let cachedCells = 0;
+function queryChart(key: string, datasetId: string, request: string) {
+  const pending = chartRequests.get(key);
+  if (pending) return pending;
+  const promise = api(`/datasets/${datasetId}/view-query`, { ...json({}), body: request })
+    .then(({ rows, data_as_of, legend_order }: QueryRows) => {
+      const value = { rows, data_as_of, legend_order };
+      const size = cellCount(value);
+      if (size <= 500_000) {
+        chartResults.set(key, value);
+        cachedCells += size;
+        while (chartResults.size > 300 || cachedCells > 500_000) {
+          const oldest = chartResults.keys().next().value!;
+          cachedCells -= cellCount(chartResults.get(oldest)!);
+          chartResults.delete(oldest);
+        }
+      }
+      return value;
+    }).finally(() => chartRequests.delete(key));
+  chartRequests.set(key, promise);
+  return promise;
 }
 function chartRequest(config: ChartConfig, dataset: Dataset, global: Filter[], page: number, pageSize: number, published: boolean) {
   const raw = ['scatter', 'histogram', 'boxplot', 'table', 'candlestick'].includes(config.type);
@@ -146,7 +170,11 @@ function ChartTile({ tile, dataset, baselines, global: incomingFilters, showUpda
   const request = configured && dataset ? chartRequest(config, dataset, global, page, pageSize, published) : '';
   // Same request on the same dataset version → reuse the cached result (switching report tabs remounts the canvas).
   const cacheKey = request && dataset ? [dataset.id, dataset.snapshot_id || '', dataset.version || '', dataset.data_as_of || '', dataset.updated_at || '', request].join('|') : '';
-  const [result, setResult] = useState<ChartResult>(() => chartResults.get(cacheKey) || { rows: [] });
+  const bindResult = (data: QueryRows) => ({ ...data, config: { ...config, legendOrder: data.legend_order } });
+  const [result, setResult] = useState<ChartResult>(() => {
+    const cached = chartResults.get(cacheKey);
+    return cached ? bindResult(cached) : { rows: [] };
+  });
   // Cached results render without the entry animation, so revisiting a tab shows charts immediately.
   const [fromCache, setFromCache] = useState(() => chartResults.has(cacheKey));
   const dataConfig = result.config ? Object.fromEntries((['dimension', 'dimensions', 'measure', 'measures', 'secondMeasure', 'secondDimension', 'legendField', 'legendOrder', 'aggregation', 'metricAggregations', 'expression'] as const).map(key => [key, result.config![key]])) : {};
@@ -155,19 +183,18 @@ function ChartTile({ tile, dataset, baselines, global: incomingFilters, showUpda
   // filter agrees). Values the selection does not list come after it, in the chart's own order. No selection → default.
   const domainField = ['pie', 'funnel'].includes(config.type) ? config.dimension : ['bar', 'line', 'area', 'mixed', 'scatter'].includes(config.type) ? config.legendField : undefined;
   const picked = domainField ? global.find(filter => filter.field === domainField && Array.isArray(filter.value) && filter.value.length)?.value as unknown[] | undefined : undefined;
-  const domainKey = picked && domainField ? JSON.stringify([...new Map([...picked, ...result.rows.map(row => row[domainField])].map(value => [JSON.stringify(value), value])).values()]) : '';
+  const domainKey = useMemo(() => picked && domainField ? JSON.stringify([...new Map([...picked, ...result.rows.map(row => row[domainField])].map(value => [JSON.stringify(value), value])).values()]) : '', [picked, domainField, result.rows]);
   const domain = useMemo(() => domainKey ? JSON.parse(domainKey) as unknown[] : undefined, [domainKey]);
   const displayConfig = useMemo(() => ({ ...tile.config, ...dataConfig, legendDomain: domain, baselines, title: chartTitle({ ...tile.config, ...dataConfig }, dataset, global, locale), ...theme, highlightWeekends, annotations: tile.config.showAnnotations && ['date', 'string', 'integer', 'number'].includes(dataset?.schema.find(field => field.name === tile.config.dimension)?.type || '') ? annotations : [], locale, colors: theme.palette === 'random' ? randomChartColors(tile.id) : theme.colors, fieldFormats: dataset?.field_formats, fieldLabels: Object.fromEntries((dataset?.schema || []).map(field => [field.name, field.display_name || field.name])) }), [tile.config, result.config, tile.id, baselines, theme, highlightWeekends, annotations, dataset?.schema, dataset?.field_formats, global, locale, domain]);
   useEffect(() => setPage(0), [config.type, config.dimension, config.dimensions, config.measure, config.measures, config.secondMeasure, config.secondDimension, config.legendField, config.aggregation, config.metricAggregations, config.sortMeasure, config.expression, config.sort, config.xAxisSort, config.limit, global, pageSize]);
   useEffect(() => {
     if (!configured || !dataset) { setError(''); setResult({ rows: [] }); setLoading(false); return; }
     const cached = chartResults.get(cacheKey);
-    if (cached) { setResult(cached); setFromCache(true); setError(''); setLoading(false); return; }
+    if (cached) { setResult(bindResult(cached)); setFromCache(true); setError(''); setLoading(false); return; }
     let active = true;
     setLoading(true); setError(''); setFromCache(false);
-    const config = tile.config;
-    api(`/datasets/${dataset.id}/view-query`, { ...json({}), body: request })
-      .then(data => { const value = { ...data, config: { ...config, legendOrder: data.legend_order } }; rememberChartResult(cacheKey, value); if (active) setResult(value); }).catch(e => { if (active) setError(e.message); }).finally(() => { if (active) setLoading(false); });
+    queryChart(cacheKey, dataset.id, request)
+      .then(data => { if (active) setResult(bindResult(data)); }).catch(e => { if (active) setError(e.message); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [cacheKey, configured]);
   const baselineText = baselines?.map(baseline => formatBaseline(baseline, locale)).join(' · ');
@@ -256,6 +283,8 @@ ${label}`, annotationHidden(link, charts, datasets)]))) };
   }));
   const annotationsByTab = useMemo(() => { const hidden: { sources: string[]; labels: Record<string, boolean> }[] = JSON.parse(hiddenAnnotations); return Object.fromEntries(tabs.map((tab, index) => { const ids = tabAnnotationIds(tab), { sources, labels } = hidden[index]; return [tab.id, annotations.filter(item => ids.includes(item.source || '') && !(labels[`${item.source}
 ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations, doc.tabs, doc.datasetFolders, doc.datasetOwners, doc.annotationTabs, hiddenAnnotations]);
+  const experimentNotes = useExperimentAnnotations([...new Set(tabs.flatMap(tab => tab.experimentAnnotations || []))]);
+  const tabAnnotations = useMemo(() => Object.fromEntries(tabs.map(tab => { const base = annotationsByTab[tab.id] || annotations, notes = experimentNotes.filter(note => (tab.experimentAnnotations || []).some(id => note.source === 'experiment:' + id)); return [tab.id, notes.length ? [...base, ...notes] : base]; })), [annotationsByTab, annotations, experimentNotes, doc.tabs]);
   const [dynamicDraft, setDynamicDraft] = useState<DynamicSourceConfig | null>(null);
   const dynamicCache = useRef<DynamicSourceCache>({ previews: new Map() });
   const [dynamicQuerying, setDynamicQuerying] = useState(false);
@@ -263,22 +292,29 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
   const [sheets, setSheets] = useState<string[]>([]), [sheet, setSheet] = useState(''), [preview, setPreview] = useState<any>(null), [busy, setBusy] = useState(false);
   const [previewMode, setPreviewMode] = useState(publicReportAccess || !!portalId);
   const [publishedView, setPublishedView] = useState(publicReportAccess || !!portalId);
-  // The editor footer's 定时任务 button spins while any of the report's tasks or dataset refreshes run (polled).
+  const [panel, setPanel] = useState<'charts' | 'history' | ModulePanel>('charts');
+  const [showReports, setShowReports] = useState(!publicReportAccess && !portalId);
+  const [showSettings, setShowSettings] = useState(false);
+  const editorVisible = !showReports && !showSettings && !publishedView && panel === 'charts';
   const [flowRunning, setFlowRunning] = useState(false);
   useEffect(() => {
-    setFlowRunning(false);
-    if (!id || publishedView) return;
-    let alive = true;
-    const check = () => {
-      if (document.hidden) return;
-      api(`/scheduled-queries/reports/${id}/flow`).then((flow: { running: boolean; tasks: { running?: boolean }[]; datasets: Record<string, { running?: boolean }> }) => {
-        if (alive) setFlowRunning(flow.running || flow.tasks.some(task => task.running) || Object.values(flow.datasets).some(source => source.running));
-      }).catch(() => {});
+    if (!id || !editorVisible || showFlow) return;
+    const controller = new AbortController();
+    let pending = false;
+    const check = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const running = await api(`/scheduled-queries/reports/${id}/running`, { signal: controller.signal });
+        if (!controller.signal.aborted) setFlowRunning(running);
+      } catch { /* A failed background poll should not interrupt editing. */ }
+      finally { pending = false; }
     };
-    check();
+    void check();
     const timer = window.setInterval(check, 5000);
-    return () => { alive = false; window.clearInterval(timer); };
-  }, [id, publishedView]);
+    document.addEventListener('visibilitychange', check);
+    return () => { controller.abort(); window.clearInterval(timer); document.removeEventListener('visibilitychange', check); };
+  }, [id, editorVisible, showFlow]);
   const [publishing, setPublishing] = useState(false);
   const [permissionReport, setPermissionReport] = useState(''), [portal, setPortal] = useState<PortalInfo | null>(null), [portalReportId, setPortalReportId] = useState(''), [publishedTheme, setPublishedTheme] = useState<{ palette: string; colors?: string[]; locale?: 'en' | 'zh-CN'; canvasWidth?: number }>({ palette: 'modern' });
   const [commentChart, setCommentChart] = useState('');
@@ -289,8 +325,6 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     api(`/dashboards/${id}/comment-counts`).then(value => { if (active) setCommentCounts(value); }).catch(error => { if (active) setMessage(error.message); });
     return () => { active = false; };
   }, [id, publishedView]);
-  const [panel, setPanel] = useState<'charts' | 'history' | ModulePanel>('charts');
-  const [showReports, setShowReports] = useState(!publicReportAccess && !portalId);
   const [reportAction, setReportAction] = useState<{ kind: 'new' } | { kind: 'delete'; report: SavedReport } | null>(null);
   const reportDialog = useRef<HTMLDialogElement>(null);
   const [reportBusy, setReportBusy] = useState(false), [reportError, setReportError] = useState('');
@@ -329,9 +363,8 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
   const activeDataset = datasets.find(item => item.id === activeDatasetId);
   const [encoding, setEncoding] = useState('utf-8-sig'), [delimiter, setDelimiter] = useState('');
   const [hasHeader, setHasHeader] = useState(true), [datasetName, setDatasetName] = useState('');
-  const [showSettings, setShowSettings] = useState(false);
   const [settingsSection, setSettingsSection] = useState('profile');
-  useEffect(() => { if (showSettings) setSettingsSection('profile'); }, [showSettings]);
+  const settingsReturn = useRef('');
   const [theme, setTheme] = useState<{ palette: string; colors?: string[]; locale?: 'en' | 'zh-CN' }>(() => {
     try { const value = JSON.parse(localStorage.getItem('mybi.chart-theme') || 'null'); if (value && [...chartPalettes.map(item => item.id), 'random', 'custom'].includes(value.palette)) return value; } catch {}
     return { palette: chartPalettes[0].id };
@@ -347,7 +380,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     catch { setMessage(t('\u65e0\u6cd5\u4fdd\u5b58\u8bbe\u7f6e\uff0c\u8bf7\u68c0\u67e5\u6d4f\u89c8\u5668\u5b58\u50a8\u6743\u9650')); }
   };
   const editorPath = id ? '/reports/' + encodeURIComponent(id) : '/reports/new';
-  const activePath = showSettings ? '/settings' : showReports ? '/reports' : panel === 'history' ? '/datasets' : panel in modulePaths ? modulePaths[panel as ModulePanel] : editorPath;
+  const activePath = showSettings ? '/settings' : showReports ? '/reports' : panel === 'history' ? '/datasets' : panel === 'experiments' && window.location.pathname.startsWith('/experiments') ? window.location.pathname : panel in modulePaths ? modulePaths[panel as ModulePanel] : editorPath;
 
   useEffect(() => {
     if (showImport) {
@@ -362,7 +395,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     }
   }, [showImport]);
   // The browser tab shows the main feature title (报表, 定时任务 …); published pages show the report name.
-  const featureTitle = showSettings ? t('设置') : showReports || panel === 'charts' ? t('报表') : panel === 'history' ? t('数据集') : panel === 'scheduled' ? t('定时任务') : panel in moduleLabels ? t(moduleLabels[panel as keyof typeof moduleLabels]) : t('报表');
+  const featureTitle = showSettings ? t('设置') : showReports || panel === 'charts' ? t('报表') : panel === 'history' ? t('数据集') : panel === 'scheduled' ? t('定时任务') : panel === 'experiments' ? 'MyLab' : panel in moduleLabels ? t(moduleLabels[panel as keyof typeof moduleLabels]) : t('报表');
   useEffect(() => { document.title = publishedView ? name : featureTitle; }, [publishedView, name, featureTitle]);
   // Scheduled tasks and report refreshes that finish (success or failure) are announced on every editor page.
   useRunNotifications(!publishedView && !offlineExport && !portalId && !publicReportAccess, setMessage);
@@ -492,29 +525,54 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
   const tile = tabCharts.find(chart => chart.id === selected);
   const dataset = datasets.find(item => item.id === (tile?.datasetId || (importedIds.includes(activeDatasetId) ? activeDatasetId : importedIds[0])));
   // All tabs' filter values: hidden (kept-alive) tabs keep rendering with their own filters.
-  const candidateFilters = doc.charts.flatMap(chart => controlFilters(chart, datasets.find(source => source.id === chart.datasetId)));
-  const filterSignature = JSON.stringify(candidateFilters);
+  const datasetIndex = useMemo(() => new Map(datasets.map(source => [source.id, source])), [datasets]);
+  const candidateFilters = useMemo(() => doc.charts.flatMap(chart => controlFilters(chart, datasetIndex.get(chart.datasetId))), [doc.charts, datasetIndex]);
+  const filterSignature = useMemo(() => JSON.stringify(candidateFilters), [candidateFilters]);
   const canvasFilters = useMemo(() => candidateFilters, [filterSignature]);
-  const dynamicDatasetIds = JSON.stringify(datasets.filter(source => importedIds.includes(source.id) && source.dynamic).map(source => source.id).sort());
+  const dynamicDatasetIds = useMemo(() => JSON.stringify(reportDatasets.filter(source => source.dynamic).map(source => source.id).sort()), [reportDatasets]);
   useEffect(() => {
-    // Keeps dynamic datasets' refresh status current while editing; exported files and public views have no server data to poll.
-    if (dynamicDatasetIds === '[]' || publicReportAccess) return;
-    let active = true;
-    const refreshDatasets = () => {
-      if (document.hidden) return;
-      api('/datasets').then((items: Dataset[]) => {
-        if (!active) return;
-        setSavedDatasets(items);
-        setDatasets(previous => previous.map(source => {
-          const next = source.dynamic && items.find(item => item.id === source.id);
-          return next && (next.version ?? 0) >= (source.version ?? 0) && JSON.stringify(next) !== JSON.stringify(source) ? next : source;
-        }));
-      }).catch(error => { if (active) setMessage(error.message); });
+    if (!editorVisible || dynamicDatasetIds === '[]' || publicReportAccess) return;
+    const ids: string[] = JSON.parse(dynamicDatasetIds);
+    const controller = new AbortController();
+    const { signal } = controller;
+    let pending = false;
+    const refreshDatasets = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const status: Record<string, Pick<Dataset, 'version' | 'snapshot_id' | 'dynamic'>> =
+          await api('/datasets/refresh-status', { ...json(ids), signal });
+        if (signal.aborted) return;
+        const changed = current.current.datasets.some(source => {
+          const next = status[source.id];
+          return next && (next.version !== source.version || next.snapshot_id !== source.snapshot_id);
+        });
+        const items: Dataset[] | undefined = changed ? await api('/datasets', { signal }) : undefined;
+        if (signal.aborted) return;
+        const updated = new Map(items?.map(item => [item.id, item]));
+        const merge = (previous: Dataset[]) => {
+          let result = previous;
+          previous.forEach((source, i) => {
+            const next = status[source.id];
+            if (!source.dynamic || !next || (next.version ?? 0) < (source.version ?? 0)) return;
+            const full = updated.get(source.id);
+            if (full && (full.version ?? 0) < (source.version ?? 0)) return;
+            if (!full && JSON.stringify(next.dynamic) === JSON.stringify(source.dynamic)) return;
+            if (result === previous) result = previous.slice();
+            result[i] = full || { ...source, dynamic: next.dynamic };
+          });
+          return result;
+        };
+        if (items) setSavedDatasets(items);
+        else setSavedDatasets(merge);
+        setDatasets(merge);
+      } catch (error) { if (!signal.aborted) setMessage((error as Error).message); }
+      finally { pending = false; }
     };
     const timer = window.setInterval(refreshDatasets, 15000);
     window.addEventListener('focus', refreshDatasets);
-    return () => { active = false; window.clearInterval(timer); window.removeEventListener('focus', refreshDatasets); };
-  }, [id, publishedView, dynamicDatasetIds]);
+    return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener('focus', refreshDatasets); };
+  }, [id, editorVisible, dynamicDatasetIds]);
   const singleColumn = publishedView && surfaceWidth > 0 && surfaceWidth < 720;
   const displayFor = (charts: Tile[]) => {
     if (!publishedView || !charts.length) return charts;
@@ -853,6 +911,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
   };
   const rememberDataset = (item: Dataset) => setDatasets(items => [...items.filter(d => d.id !== item.id), item]);
   const refreshSavedDatasets = () => api('/datasets').then(setSavedDatasets).catch(e => setMessage(e.message));
+  const [experimentDataset, setExperimentDataset] = useState('');
   const acceptDataset = (item: Dataset) => {
     rememberDataset(item);
     setSavedDatasets(items => [...items.filter(value => value.id !== item.id), item]);
@@ -898,7 +957,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     const prepared = preparePreview(value);
     detectedPreview.current = prepared; setPreview(prepared);
   };
-  const refresh = () => { refreshSavedDatasets(); api('/dashboards').then(setDashboards).catch(e => setMessage(e.message)); };
+  const refresh = () => { refreshSavedDatasets(); api('/dashboards?compact=true').then(setDashboards).catch(e => setMessage(e.message)); };
 
   const copyChart = (chart: Tile) => {
     setCopied(structuredClone(chart)); setPasteArmed(true); pasteAt.current = undefined;
@@ -941,7 +1000,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
       const sourcesById = new Map(sources.map(source => [source.id, source]));
       const charts = reportDocument.charts.map(chart => {
         const { config } = chart;
-        if (config.autoTitle === false || config.type === 'filter' || config.type === 'title') return chart;
+        if (config.autoTitle === false || config.type === 'filter' || noDataTypes(config.type)) return chart;
         return { ...chart, config: { ...config, title: chartTitle(config, sourcesById.get(chart.datasetId), [], locale) } };
       });
       const payload: ExportPayload = { report: { id: id || 'export', name: name.trim() || t('未命名报表'), document: { ...reportDocument, charts, datasets: sources.map(source => ({ ...source, snapshot_id: data[source.id].snapshot_id, data_as_of: data[source.id].data_as_of, dynamic: source.dynamic ? { schedule: { enabled: false, time: '00:00', timezone: 'UTC' } } : undefined })) }, theme: { ...theme, locale, canvasWidth: canvasRef.current?.clientWidth } }, canvasWidth: canvasRef.current?.clientWidth, data, annotations: annotationRows };
@@ -975,8 +1034,8 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
       if (covering && at.x >= 0 && at.y >= 0) y = covering.y + covering.h;
       const copy = { ...structuredClone(copied), id: crypto.randomUUID(), w, x, y };
       if (copy.config.type === 'filter') copy.config.title = nextFilterTitle(tabCharts);
-      else if (copy.config.type !== 'title') copy.config = nextMetricConfig(copy.config, datasets.find(item => item.id === copy.datasetId));
-      change({ ...doc, charts: pushGridTiles([...tabCharts, copy], [copy]) }); setCopied(structuredClone(copy)); setSelected(copy.id); if (copy.config.type !== 'title') setActiveDatasetId(copy.datasetId); setPasteArmed(false); setMessage(t("已粘贴，可在右侧修改图表"));
+      else if (!noDataTypes(copy.config.type)) copy.config = nextMetricConfig(copy.config, datasets.find(item => item.id === copy.datasetId));
+      change({ ...doc, charts: pushGridTiles([...tabCharts, copy], [copy]) }); setCopied(structuredClone(copy)); setSelected(copy.id); if (!noDataTypes(copy.config.type)) setActiveDatasetId(copy.datasetId); setPasteArmed(false); setMessage(t("已粘贴，可在右侧修改图表"));
       return;
     }
     // No click position (Ctrl+V before clicking the canvas): first free space, else after the last component.
@@ -985,9 +1044,9 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     if (!position) { setMessage(t("图表宽度超出画布，请调整图表宽度")); return; }
     const copy = { ...structuredClone(copied), id: crypto.randomUUID(), ...position };
     if (copy.config.type === 'filter') copy.config.title = nextFilterTitle(tabCharts);
-    else if (copy.config.type !== 'title') copy.config = nextMetricConfig(copy.config, datasets.find(item => item.id === copy.datasetId));
+    else if (!noDataTypes(copy.config.type)) copy.config = nextMetricConfig(copy.config, datasets.find(item => item.id === copy.datasetId));
     // Later pastes continue from this copy, stepping through the remaining metrics.
-    change({ ...doc, charts: [...tabCharts, copy] }); setCopied(structuredClone(copy)); setSelected(copy.id); if (copy.config.type !== 'title') setActiveDatasetId(copy.datasetId); setPasteArmed(false); setMessage(t("已粘贴，可在右侧修改图表"));
+    change({ ...doc, charts: [...tabCharts, copy] }); setCopied(structuredClone(copy)); setSelected(copy.id); if (!noDataTypes(copy.config.type)) setActiveDatasetId(copy.datasetId); setPasteArmed(false); setMessage(t("已粘贴，可在右侧修改图表"));
   };
   const clickCanvas = (event: React.MouseEvent<HTMLDivElement>) => {
     if ((event.target as Element).closest('.chart-card,.report-tabs')) return;
@@ -1046,9 +1105,9 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     return () => window.clearTimeout(timer);
   }, [deleted]);
   useEffect(() => { if (!publicReportAccess && !portalId) refresh(); }, []);
-  const addChart = (type: ChartType) => {
-    if (type === 'title') {
-      const added: Tile = { id: crypto.randomUUID(), datasetId: '', config: { type }, filters: [], filterMode: 'global', x: 0, y: Math.max(0, ...tabCharts.map(chart => chart.y + chart.h)), w: grid.columns, h: titleRows };
+  const addChart = (type: ChartType, experimentView: ChartConfig['experimentView'] = 'scorecard') => {
+    if (noDataTypes(type)) {
+      const added: Tile = { id: crypto.randomUUID(), datasetId: '', config: type === 'experiment' ? { type, experimentView, experimentRoles: ['primary', 'guardrail'] } : { type }, filters: [], filterMode: 'global', x: 0, y: Math.max(0, ...tabCharts.map(chart => chart.y + chart.h)), w: grid.columns, h: type === 'experiment' ? Math.min(10, grid.rows) : titleRows };
       change({ ...doc, charts: [...tabCharts, added] });
       setSelected(added.id);
       return;
@@ -1203,7 +1262,11 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
       const form = new FormData(); form.append('file', file);
       const result = await api('/dashboards/import', { method: 'POST', body: form });
       setDashboards(items => [result, ...items]);
-      setMessage(result.import_warnings?.length ? t('报表已导入；{0} 个动态数据集需要在设置中重新配置连接', result.import_warnings.length) : t('报表已导入'));
+      const warnings = result.import_warnings || [];
+      const snapshots = warnings.filter((warning: { code: string }) => warning.code === 'derived_snapshot_only').length;
+      const connections = warnings.length - snapshots;
+      setMessage([connections ? t('报表已导入；{0} 个动态数据集需要在设置中重新配置连接', connections) : t('报表已导入'),
+        snapshots ? t('{0} 个衍生指标缺少来源，仅保留静态结果', snapshots) : ''].filter(Boolean).join(' '));
     } catch (error) { setMessage((error as Error).message); } finally { setReportBusy(false); }
   };
   const copyReport = async (reportId: string) => {
@@ -1289,6 +1352,18 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     setReportBusy(true);
     try { await runEach(ids, removeReport); } finally { setReportBusy(false); }
   };
+  const publishExperiment = async (experimentId: string, title: string, frozen: boolean) => {
+    const charts = (['scorecard', 'forest', 'trend'] as const).map((experimentView, index): Tile => ({
+      id: crypto.randomUUID(), datasetId: '', filters: [], filterMode: 'global',
+      x: 0, y: index * 13, w: 24, h: 13,
+      config: { type: 'experiment', experimentId, experimentView, experimentRoles: ['primary', 'secondary', 'guardrail'],
+        freezeExperiment: frozen, title: t(['实验记分卡', '提升森林图', '实验趋势'][index]) },
+    }));
+    const saved = await api('/dashboards', json({ name: title, document: { charts, datasets: [], filters: [] } }));
+    setDashboards(items => [...items, saved]);
+    await publishSaved(saved, false);
+    return { reportId: saved.id, url: '/view/' + encodeURIComponent(saved.id) };
+  };
   const publish = async (reportId?: string) => {
     if (publishing || saving.current) return;
     const tab = window.open('about:blank', '_blank');
@@ -1335,8 +1410,12 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     if (view) { void openPublished(decodeURIComponent(view[1])); return; }
     const legacy = new URLSearchParams(window.location.hash.slice(1)).get('dashboard');
     if (legacy) { void open(legacy, true); return; }
-    if (path === '/settings') { setPublishedView(false); setPreviewMode(false); setShowSettings(true); return; }
-    const module = (Object.keys(modulePaths) as ModulePanel[]).find(key => modulePaths[key] === path);
+    if (path === '/settings') {
+      const section = new URLSearchParams(window.location.search).get('section');
+      setSettingsSection(settingsItems.find(([key]) => key === section)?.[0] || 'profile');
+      setPublishedView(false); setPreviewMode(false); setShowSettings(true); return;
+    }
+    const module = path.startsWith('/experiments/') ? 'experiments' : (Object.keys(modulePaths) as ModulePanel[]).find(key => modulePaths[key] === path);
     if (module) { setPublishedView(false); setPreviewMode(false); setShowSettings(false); setShowReports(false); setPanel(module); return; }
     if (path === '/datasets') { setPublishedView(false); setPreviewMode(false); setShowSettings(false); setShowReports(false); setPanel('history'); navigateTo('/datasets'); refreshSavedDatasets(); return; }
     if (path === '/reports/new') {
@@ -1351,7 +1430,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
       if (value) { void open(value, true); return; }
     }
     setPublishedView(false); setPreviewMode(false); setCommentChart(''); setShowSettings(false); setShowReports(true); navigateTo('/reports', true);
-    api('/dashboards').then(setDashboards).catch(error => setMessage(error.message));
+    api('/dashboards?compact=true').then(setDashboards).catch(error => setMessage(error.message));
   };
   useEffect(() => {
     const restore = () => restoreRoute.current?.();
@@ -1432,6 +1511,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
       }
       else {
         for (const [key, value] of dynamicCache.current.previews) if (value.preview_id === preview?.preview_id) dynamicCache.current.previews.delete(key);
+        if (panel === 'experiments') setExperimentDataset(result.id);
         acceptDataset(result); setShowImport(false); setFile(null); setPreview(null); setEditingDataset(null); setEditingField('');
         if (panel === 'charts') {
           const added = !importedIds.includes(result.id);
@@ -1459,7 +1539,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
   };
   const baselineDatasetIds = new Set(reportDatasets.filter(source => source.baseline_values != null).map(source => source.id));
   const usedDatasetIds = new Set(doc.charts.flatMap(({ datasetId, config }) => [
-    ...(config.type === 'title' ? [] : [datasetId]),
+    ...(noDataTypes(config.type) ? [] : [datasetId]),
     ...(config.showBaselines && baselineAxisCharts.includes(config.type) ? (config.baselineFields || []).map(field => field.datasetId).filter(id => baselineDatasetIds.has(id)) : []),
   ]));
   for (const source of annotationSources) {
@@ -1495,13 +1575,14 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
   }} />;
   return <div ref={appRef} className={`app-shell ${publishedView ? 'published-view' : ''} ${publishedView ? 'canvas-display' : ''} ${commentChart ? 'comments-open' : ''} ${showSettings ? "settings-open" : showReports ? "reports-open" : panel === "history" || panel in modulePaths ? "datasets-open" : ""} ${portal ? 'portal-view' : ''}`}>
     {openingReport && <div className="report-loading" role="status" aria-live="polite">{t('正在打开报表…')}</div>}
-    <aside className="rail">
-      <button aria-label={t("历史数据集")} className={!showSettings && !showReports && panel === 'history' ? 'rail-active' : ''} onClick={() => { setShowSettings(false); setShowReports(false); setPanel('history'); navigateTo('/datasets'); refreshSavedDatasets(); }}><Icon name="datasets" /><span>{t("数据集")}</span></button>
-      <button aria-label={t("报表")} className={!showSettings && (showReports || panel === 'charts') ? 'rail-active' : ''} onClick={() => { setShowSettings(false); setShowReports(true); navigateTo('/reports'); api('/dashboards').then(setDashboards).catch(error => setMessage(error.message)); }}><Icon name="report" /><span>{t("报表")}</span></button>
-      <button aria-label={t("定时任务")} className={!showSettings && !showReports && panel === 'scheduled' ? 'rail-active' : ''} onClick={() => { setShowSettings(false); setShowReports(false); setPanel('scheduled'); navigateTo('/scheduled-queries'); }}><Icon name="schedule" /><span>{t("定时任务")}</span></button>
-      {(['portals', 'users', 'roles', 'permissions'] as const).map(module => <button key={module} aria-label={t(moduleLabels[module])} className={!showSettings && !showReports && panel === module ? 'rail-active' : ''} onClick={() => { setShowSettings(false); setShowReports(false); setPanel(module); navigateTo(modulePaths[module]); }}><Icon name={module === 'portals' ? 'portal' : module === 'users' ? 'user' : module === 'roles' ? 'roles' : 'permissions'} /><span>{t(moduleLabels[module])}</span></button>)}
-      <button className={showSettings ? 'rail-active rail-settings' : 'rail-settings'} aria-label={t("设置")} onClick={() => { setShowSettings(true); navigateTo('/settings'); }}><Icon name="settings" /><span>{t("设置")}</span></button>
-    </aside>
+    {!publishedView && <NavigationRail current={showSettings ? '/settings?section=' + settingsSection
+      : showReports || panel === 'charts' ? '/reports' : panel === 'history' ? '/datasets'
+      : modulePaths[panel]}
+      navigate={path => {
+        if (path.startsWith('/settings') && !showSettings) settingsReturn.current = window.location.pathname + window.location.search;
+        navigateTo(path);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }} />}
     {publishedView && (portal || viewMenu) && <nav id="view-report-menu" className={`portal-menu${viewMenu ? ' view-menu-open' : ''}`} aria-label={portal?.name || t('报表标签页')}>
       {portal && <h1 title={portal.name}>{portal.name}</h1>}
       {portal && !portal.reports.length && <p>{t('暂无已发布的报表')}</p>}
@@ -1530,9 +1611,12 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     <section className="sidebar left-panel">
       {sidebarResizer('left')}
 
-        <div className="toolbar-controls"><button onClick={() => addChart('filter')}><Icon name="funnel" />{t("筛选器")}</button></div><div className="section-title">{t("可选图表")}</div><div className="chart-list-frame"><div tabIndex={0} aria-label={t("可选图表列表")} className={`chart-grid ${chartsScrolling ? 'is-scrolling' : ''}`} onScroll={e => { const list = e.currentTarget, height = Math.max(20, list.clientHeight * list.clientHeight / list.scrollHeight); list.parentElement!.style.setProperty('--thumb-height', height + 'px'); list.parentElement!.style.setProperty('--thumb-top', (list.scrollTop / Math.max(1, list.scrollHeight - list.clientHeight) * (list.clientHeight - height)) + 'px'); setChartsScrolling(true); window.clearTimeout(scrollTimer.current); scrollTimer.current = window.setTimeout(() => setChartsScrolling(false), 650); }}><button onClick={() => addChart('title')}><Icon name="title" />{t('标题')}</button>{chartRegistry.map(chart => <button key={chart.id} onClick={() => addChart(chart.id)}><Icon name={chart.id} />{chart.label}</button>)}</div><span className="chart-scroll-thumb" aria-hidden="true" /></div>
+        <div className="toolbar-controls"><button onClick={() => addChart('filter')}><Icon name="funnel" />{t("筛选器")}</button>
+          <button onClick={() => addChart('experiment', 'scorecard')}><Icon name="experiment" />{t('实验记分卡')}</button>
+          <button onClick={() => addChart('experiment', 'forest')}><Icon name="forest" />{t('提升森林图')}</button>
+          <button onClick={() => addChart('experiment', 'trend')}><Icon name="line" />{t('实验趋势')}</button></div><div className="section-title">{t("可选图表")}</div><div className="chart-list-frame"><div tabIndex={0} aria-label={t("可选图表列表")} className={`chart-grid ${chartsScrolling ? 'is-scrolling' : ''}`} onScroll={e => { const list = e.currentTarget, height = Math.max(20, list.clientHeight * list.clientHeight / list.scrollHeight); list.parentElement!.style.setProperty('--thumb-height', height + 'px'); list.parentElement!.style.setProperty('--thumb-top', (list.scrollTop / Math.max(1, list.scrollHeight - list.clientHeight) * (list.clientHeight - height)) + 'px'); setChartsScrolling(true); window.clearTimeout(scrollTimer.current); scrollTimer.current = window.setTimeout(() => setChartsScrolling(false), 650); }}><button onClick={() => addChart('title')}><Icon name="title" />{t('标题')}</button>{chartRegistry.map(chart => <button key={chart.id} onClick={() => addChart(chart.id)}><Icon name={chart.id} />{chart.label}</button>)}</div><span className="chart-scroll-thumb" aria-hidden="true" /></div>
     </section>
-    {panel === 'portals' || panel === 'users' || panel === 'roles' || panel === 'permissions' ? <main className="reports-page dataset-management access-page">{panel === 'portals' ? <PortalsPage onMessage={setMessage} /> : panel === 'users' ? <UsersPage onMessage={setMessage} /> : panel === 'roles' ? <RolesPage onMessage={setMessage} /> : <PermissionsPage onMessage={setMessage} openReportId={permissionReport} onOpened={() => setPermissionReport('')} />}</main> : panel === 'scheduled' ? <main className="reports-page dataset-management scheduled-page"><ScheduledQueries onMessage={setMessage} onOpenReport={reportId => void open(reportId)} /></main> : panel === 'history' ? <DatasetManager onEdit={source => void openFieldSettings(source, false, true)} onMessage={setMessage} onView={source => void openFieldSettings(source, true)} datasets={savedDatasets} onConnect={() => { setEditingDataset(null); setPreview(null); setShowImport(true); }} onDeleted={value => { setSavedDatasets(items => items.filter(item => item.id !== value)); setDatasets(items => items.filter(item => item.id !== value)); setImportedIds(items => items.filter(item => item !== value)); }} /> : <main ref={publishedWorkspace} className="workspace">{restoredDraft && <div className="draft-notice" role="status"><span>{t('\u5df2\u52a0\u8f7d\u672a\u4fdd\u5b58\u5185\u5bb9\uff0c\u786e\u8ba4\u4f7f\u7528\u540e\u8bf7\u70b9\u51fb\u4fdd\u5b58')}</span><button onClick={() => void open(id)}>{t('\u6253\u5f00\u5df2\u4fdd\u5b58\u7248\u672c')}</button></div>}<div ref={workspaceScroll} className={pasteArmed ? "workspace-scroll paste-armed" : "workspace-scroll"} onClick={clickCanvas}>{publishedView && reportTabs}<div id="report-tab-panel" role="tabpanel" aria-labelledby={publishedView && tabs.length === 1 ? undefined : 'report-tab-' + activeTab.id} aria-label={publishedView && tabs.length === 1 ? activeTab.name : undefined} className="report-tab-panel">
+    {panel === 'experiments' ? <main className="reports-page dataset-management access-page exp-page"><ExperimentsPage onPublish={publishExperiment} onMessage={setMessage} imported={experimentDataset} onConnect={() => { selectSourceKind('dynamic'); setEditingDataset(null); setPreview(null); setShowImport(true); }} /></main> : panel === 'portals' || panel === 'users' || panel === 'roles' || panel === 'permissions' ? <main className="reports-page dataset-management access-page">{panel === 'portals' ? <PortalsPage onMessage={setMessage} /> : panel === 'users' ? <UsersPage onMessage={setMessage} /> : panel === 'roles' ? <RolesPage onMessage={setMessage} /> : <PermissionsPage onMessage={setMessage} openReportId={permissionReport} onOpened={() => setPermissionReport('')} />}</main> : panel === 'scheduled' ? <main className="reports-page dataset-management scheduled-page"><ScheduledQueries onMessage={setMessage} onOpenReport={reportId => void open(reportId)} /></main> : panel === 'history' ? <DatasetManager onSaved={acceptDataset} onEdit={source => void openFieldSettings(source, false, true)} onMessage={setMessage} onView={source => void openFieldSettings(source, true)} datasets={savedDatasets} onConnect={() => { setEditingDataset(null); setPreview(null); setShowImport(true); }} onDeleted={value => { setSavedDatasets(items => items.filter(item => item.id !== value)); setDatasets(items => items.filter(item => item.id !== value)); setImportedIds(items => items.filter(item => item !== value)); }} /> : <main ref={publishedWorkspace} className="workspace">{restoredDraft && <div className="draft-notice" role="status"><span>{t('\u5df2\u52a0\u8f7d\u672a\u4fdd\u5b58\u5185\u5bb9\uff0c\u786e\u8ba4\u4f7f\u7528\u540e\u8bf7\u70b9\u51fb\u4fdd\u5b58')}</span><button onClick={() => void open(id)}>{t('\u6253\u5f00\u5df2\u4fdd\u5b58\u7248\u672c')}</button></div>}<div ref={workspaceScroll} className={pasteArmed ? "workspace-scroll paste-armed" : "workspace-scroll"} onClick={clickCanvas}>{publishedView && reportTabs}<div id="report-tab-panel" role="tabpanel" aria-labelledby={publishedView && tabs.length === 1 ? undefined : 'report-tab-' + activeTab.id} aria-label={publishedView && tabs.length === 1 ? activeTab.name : undefined} className="report-tab-panel">
       <div ref={setCanvasNode} tabIndex={0} className={`grid-surface ${resizing ? 'is-resizing' : ''} ${!previewMode && tile && tile.config.type !== 'filter' ? 'chart-focused' : ''}`} data-testid="grid-surface" style={{ minHeight: Math.max(displayRows, ...(insertion?.charts.map(chart => chart.y + chart.h + (previewMode ? 0 : 4)) || [])) * ROW_UNIT - ROW_GAP, ...(publishedCanvasWidth ? { maxWidth: publishedCanvasWidth, margin: '0 auto' } : {}) }} onPaste={e => { if (copied && !previewMode) { e.preventDefault(); pasteChart(pasteAt.current); } }} onKeyDown={e => { if (e.key === 'Escape') { setPasteArmed(false); setSelected(''); } if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && tile && !previewMode) { e.preventDefault(); copyChart(tile); } }}>
       {!tabCharts.length && <div className="empty-canvas">{t("\u5148\u63a5\u5165\u6570\u636e\uff0c\u518d\u4ece\u5de6\u4fa7\u6dfb\u52a0\u4efb\u610f\u6570\u91cf\u7684\u56fe\u8868")}</div>}
       {!publishedView && !previewMode && doc.showGuides && <div className="grid-guides" aria-hidden="true">{widths.slice(0, -1).map((column, index) => <span key={index} style={{ left: `calc((100% + 8px) * ${column / grid.columns} - 4px)` }} />)}</div>}
@@ -1549,15 +1633,15 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
       }}>
         {shown.map(c => {
           const locale = publishedView ? publishedTheme.locale || getChartLocale() : getChartLocale();
-          const title = c.config.type === 'filter' ? '' : c.config.type === 'title'
+          const title = c.config.type === 'filter' ? '' : c.config.type === 'experiment' ? c.config.title ?? translate(locale, '实验结果') : c.config.type === 'title'
             ? c.config.title ?? translate(locale, '标题')
             : chartTitle(c.config, datasets.find(source => source.id === c.datasetId), chartFilters(c, tabItems), locale);
           const description = c.config.type === 'filter' ? '' : c.config.description?.trim();
-          return <article key={c.id} id={'chart-' + c.id} data-testid="chart-tile" style={c.config.type === 'filter' && filterHeights[c.id] ? { ...previewShift(c), '--filter-content-h': `${Math.min(filterHeights[c.id], c.h * ROW_UNIT - ROW_GAP)}px` } as CSSProperties : previewShift(c)} className={`chart-card ${previewShift(c) ? 'preview-shift' : ''} ${c.config.type === 'kpi' ? 'kpi-card' : c.config.type === 'title' ? 'title-card' : ''} ${c.config.type === 'filter' ? 'filter-card' : ''} ${!publishedView && selected === c.id ? 'active-card' : ''}`} onPointerDownCapture={() => { if (publishedView) return; setSelected(c.id); if (c.config.type !== 'title') setActiveDatasetId(c.datasetId); }} onClick={() => { if (publishedView) return; setCommentChart(''); setSelected(c.id); if (c.config.type !== 'title') setActiveDatasetId(c.datasetId); }}><div className="card-head">
+          return <article key={c.id} id={'chart-' + c.id} data-testid="chart-tile" style={c.config.type === 'filter' && filterHeights[c.id] ? { ...previewShift(c), '--filter-content-h': `${Math.min(filterHeights[c.id], c.h * ROW_UNIT - ROW_GAP)}px` } as CSSProperties : previewShift(c)} className={`chart-card ${previewShift(c) ? 'preview-shift' : ''} ${c.config.type === 'kpi' ? 'kpi-card' : c.config.type === 'title' ? 'title-card' : ''} ${c.config.type === 'filter' ? 'filter-card' : ''} ${!publishedView && selected === c.id ? 'active-card' : ''}`} onPointerDownCapture={() => { if (publishedView) return; setSelected(c.id); if (!noDataTypes(c.config.type)) setActiveDatasetId(c.datasetId); }} onClick={() => { if (publishedView) return; setCommentChart(''); setSelected(c.id); if (!noDataTypes(c.config.type)) setActiveDatasetId(c.datasetId); }}><div className="card-head">
           <span className="chart-heading">
             <strong title={title || undefined} style={c.config.type === 'title' ? { fontSize: titleFontSize(c.config) } : undefined}>{title}</strong>
             {description && <ChartDescription text={description} label={translate(locale, '图表说明')} />}
-          </span>{!previewMode && <button className="tile-drag-handle" aria-label={t('\u62d6\u52a8\u7ec4\u4ef6')} title={t('\u6309\u4f4f\u62d6\u52a8\u7ec4\u4ef6')}>&#8943;</button>}<div className="tile-actions">{!offlineExport && c.config.type !== 'filter' && c.config.type !== 'title' && <button className="comment-button" aria-expanded={commentChart === c.id} aria-label={t('\u8bc4\u8bba') + ' ' + (commentCounts[c.id] || 0)} onClick={event => { event.stopPropagation(); setSelected(c.id); setCommentChart(current => current === c.id ? '' : c.id); }}><Icon name="comment" /></button>}{!previewMode && <button title={t("\u590d\u5236\u56fe\u8868")} aria-label={t("\u590d\u5236\u56fe\u8868")} onClick={e => { e.stopPropagation(); copyChart(c); }}><Icon name="copy" /></button>}{c.config.type !== 'filter' && c.config.type !== 'title' && <button title={t("\u590d\u5236\u4e3a\u56fe\u7247")} aria-label={t("\u590d\u5236\u4e3a\u56fe\u7247")} onClick={e => { e.stopPropagation(); void copyChartImage(c); }}><Icon name="image" /></button>}{!previewMode && <button className="remove-dataset remove-component" aria-label={t("\u5220\u9664\u56fe\u8868")} onClick={e => { e.stopPropagation(); deleteChart(c); }}><Icon name="remove" /></button>}</div></div>{c.config.type === 'filter' ? <FilterControl displayLocale={publishedView ? publishedTheme.locale : undefined} tile={c} onContentSize={(width, height) => fitFilterSize(c.id, width, height)} dataset={datasets.find(d => d.id === c.datasetId)} global={[]} onChange={(config, automatic) => { if (automatic) { setDoc(previous => ({ ...previous, charts: previous.charts.map(item => item.id === c.id ? { ...item, config: { ...item.config, ...config } } : item) })); if (!publishedView) setDirty(true); } else change({ ...doc, charts: tabCharts.map(item => item.id === c.id ? { ...item, config: { ...item.config, ...config } } : item) }); }} /> : c.config.type !== 'title' && <ChartTile baselines={c.config.showBaselines ? baselineOptions.filter(option => c.config.baselineFields?.some(field => field.datasetId === option.datasetId && field.field === option.field && (field.row ?? 0) === option.row)) : undefined} annotations={annotationsByTab[c.tabId || tabs[0].id] || annotations} highlightWeekends={doc.highlightWeekends} published={publishedView} theme={publishedView ? publishedTheme : theme} showUpdatedAt={showUpdatedAt} tile={c} dataset={datasets.find(d => d.id === c.datasetId)} global={chartFilters(c, tabItems)} />}</article>; })}
+          </span>{!previewMode && <button className="tile-drag-handle" aria-label={t('\u62d6\u52a8\u7ec4\u4ef6')} title={t('\u6309\u4f4f\u62d6\u52a8\u7ec4\u4ef6')}>&#8943;</button>}<div className="tile-actions">{!offlineExport && c.config.type !== 'filter' && (c.config.type === 'experiment' || !noDataTypes(c.config.type)) && <button className="comment-button" aria-expanded={commentChart === c.id} aria-label={t('\u8bc4\u8bba') + ' ' + (commentCounts[c.id] || 0)} onClick={event => { event.stopPropagation(); setSelected(c.id); setCommentChart(current => current === c.id ? '' : c.id); }}><Icon name="comment" /></button>}{!previewMode && <button title={t("\u590d\u5236\u56fe\u8868")} aria-label={t("\u590d\u5236\u56fe\u8868")} onClick={e => { e.stopPropagation(); copyChart(c); }}><Icon name="copy" /></button>}{c.config.type !== 'filter' && !noDataTypes(c.config.type) && <button title={t("\u590d\u5236\u4e3a\u56fe\u7247")} aria-label={t("\u590d\u5236\u4e3a\u56fe\u7247")} onClick={e => { e.stopPropagation(); void copyChartImage(c); }}><Icon name="image" /></button>}{!previewMode && <button className="remove-dataset remove-component" aria-label={t("\u5220\u9664\u56fe\u8868")} onClick={e => { e.stopPropagation(); deleteChart(c); }}><Icon name="remove" /></button>}</div></div>{c.config.type === 'filter' ? <FilterControl displayLocale={publishedView ? publishedTheme.locale : undefined} tile={c} onContentSize={(width, height) => fitFilterSize(c.id, width, height)} dataset={datasets.find(d => d.id === c.datasetId)} global={[]} onChange={(config, automatic) => { if (automatic) { setDoc(previous => ({ ...previous, charts: previous.charts.map(item => item.id === c.id ? { ...item, config: { ...item.config, ...config } } : item) })); if (!publishedView) setDirty(true); } else change({ ...doc, charts: tabCharts.map(item => item.id === c.id ? { ...item, config: { ...item.config, ...config } } : item) }); }} /> : c.config.type === 'experiment' ? <ExperimentTile config={c.config} /> : !noDataTypes(c.config.type) && <ChartTile baselines={c.config.showBaselines ? baselineOptions.filter(option => c.config.baselineFields?.some(field => field.datasetId === option.datasetId && field.field === option.field && (field.row ?? 0) === option.row)) : undefined} annotations={tabAnnotations[c.tabId || tabs[0].id] || annotations} highlightWeekends={doc.highlightWeekends} published={publishedView} theme={publishedView ? publishedTheme : theme} showUpdatedAt={showUpdatedAt} tile={c} dataset={datasets.find(d => d.id === c.datasetId)} global={chartFilters(c, tabItems)} />}</article>; })}
       </GridLayout></div>; })}
       {insertion && (insertion.side === 'top' || insertion.side === 'bottom') && <div className="insertion-preview" aria-hidden="true">{(() => { const target = tabCharts.find(chart => chart.id === insertion.targetId); if (!target) return null; const row = insertion.side === 'top' ? target.y : Math.max(...tabCharts.filter(chart => chart.id !== insertion.movingId && chart.y === target.y).map(chart => chart.y + chart.h)); return <div className="insertion-line" style={{ top: Math.max(0, row * ROW_UNIT - ROW_GAP / 2 - 1) }}><span>{t('松开以插入')}</span></div>; })()}</div>}
       </div></div></div><footer className="workspace-status"><div className="footer-data-controls"><button className="import-button square-add-button" title={t("接入数据")} aria-label={t("接入数据")} disabled={busy} onClick={() => { setEditingDataset(null); setEditingSource(false); setEditingField(''); setPreview(null); setShowImport(true); }}><Icon name="add" /></button><div className="working-dataset"><details className="dataset-picker" ref={datasetPicker} onKeyDown={event => { if (event.key === 'Escape') { event.currentTarget.open = false; event.currentTarget.querySelector('summary')?.focus(); } }}><summary aria-label={t('\u9009\u62e9\u6570\u636e\u96c6')} title={datasetDisplayName(dataset)}>{dataset && <DatasetTag dynamic={dataset.dynamic} baseline={!!dataset.baseline_values} annotation={!!Object.keys(dataset.annotation_fields || {}).length} />}<span>{datasetDisplayName(dataset) || t('\u6682\u65e0\u6570\u636e\u96c6')}</span><img src="/import-icons/chevron-down.svg" alt="" /></summary><DatasetFolderMenu key={JSON.stringify([id, activeTab.id])} activeTabId={activeTab.id} entries={reportDatasets.map(source => ({
@@ -1571,17 +1655,22 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
       {annotationApplied(activeTab.id, activeAnnotation.id) && followTargets.length > 0 && <div className="scheduled-depends annotation-current-tab"><span>{t('当前画布：{0}', activeTab.name)}<small>{t('跟随筛选器只作用于当前画布')}</small></span><AnnotationFollow targets={followTargets} value={activeTab.annotationLinks?.[activeAnnotation.id]} onChange={link => { const links = { ...activeTab.annotationLinks }; if (link) links[activeAnnotation.id] = link; else delete links[activeAnnotation.id]; change({ ...doc, tabs: tabs.map(tab => tab.id === activeTab.id ? { ...tab, annotationLinks: links } : tab) }, true); }} /><PropertyDrill label={t('按标注设置')} value={Object.keys(activeTab.annotationLabelLinks?.[activeAnnotation.id] || {}).length || undefined}><div className="annotation-labels">{[...new Set(annotations.filter(item => item.source === activeAnnotation.id).map(item => item.label))].map(label => <div key={label}><strong title={label}>{label}</strong><AnnotationFollow targets={followTargets} value={activeTab.annotationLabelLinks?.[activeAnnotation.id]?.[label]} onChange={link => { const own = { ...activeTab.annotationLabelLinks?.[activeAnnotation.id] }; if (link) own[label] = link; else delete own[label]; change({ ...doc, tabs: tabs.map(tab => tab.id === activeTab.id ? { ...tab, annotationLabelLinks: { ...tab.annotationLabelLinks, [activeAnnotation.id]: own } } : tab) }, true); }} /></div>)}</div></PropertyDrill></div>}
       <div className="field-row"><label><input type="checkbox" checked={tabAnnotationCharts.length > 0 && tabAnnotationCharts.every(chart => chart.config.showAnnotations)} onChange={event => change({ ...doc, charts: doc.charts.map(chart => tabAnnotationCharts.some(item => item.id === chart.id) ? { ...chart, config: { ...chart.config, showAnnotations: event.target.checked } } : chart) }, true)} />{t('标注')}</label><select aria-label={t('标注样式')} disabled={!tabAnnotationCharts.some(chart => chart.config.showAnnotations)} value={new Set(tabAnnotationCharts.map(chart => chart.config.annotationStyle || 'range')).size === 1 ? tabAnnotationCharts[0].config.annotationStyle || 'range' : ''} onChange={event => { const style = event.target.value as ChartConfig['annotationStyle']; if (style) change({ ...doc, charts: doc.charts.map(chart => tabAnnotationCharts.some(item => item.id === chart.id) ? { ...chart, config: { ...chart.config, annotationStyle: style } } : chart) }, true); }}>{new Set(tabAnnotationCharts.map(chart => chart.config.annotationStyle || 'range')).size !== 1 && <option value="">{t('混合')}</option>}<option value="start">{t('竖线')}</option><option value="range">{t('区间')}</option></select></div>
       <small className="source-hint">{t('标注开关和样式作用于当前画布中支持标注的图表')}</small>
-    </fieldset>}{!commentChart && !tile && !publishedView && (() => {
+    </fieldset>}{!commentChart && !tile && !publishedView && <ExperimentAnnotationSettings tabName={activeTab.name} value={activeTab.experimentAnnotations || []} onChange={ids => change({ ...doc, tabs: tabs.map(tab => tab.id === activeTab.id ? { ...tab, experimentAnnotations: ids } : tab) }, true)} />}{!commentChart && !tile && !publishedView && (() => {
       // Batch edits apply to charts on the current tab; the selects reset after applying.
-      const charts = tabCharts.filter(chart => chart.config.type !== 'filter' && chart.config.type !== 'title'), legendTypes = ['bar', 'line', 'area', 'mixed', 'scatter'];
+      const charts = tabCharts.filter(chart => chart.config.type !== 'filter' && !noDataTypes(chart.config.type)), legendTypes = ['bar', 'line', 'area', 'mixed', 'scatter'];
       const sourceOf = (chart: Tile) => datasets.find(item => item.id === chart.datasetId);
       const legendFields = [...new Map(charts.flatMap(chart => (sourceOf(chart)?.schema || []).filter(field => ['string', 'date'].includes(field.type)).map(field => [field.name, field.display_name || field.name] as const))).entries()];
-      const batch = (update: (chart: Tile) => Partial<ChartConfig> | null) => change({ ...doc, charts: tabCharts.map(chart => { const next = chart.config.type === 'filter' || chart.config.type === 'title' ? null : update(chart); return next ? { ...chart, config: { ...chart.config, ...next, autoTitle: true } } : chart; }) });
+      const batch = (update: (chart: Tile) => Partial<ChartConfig> | null) => change({ ...doc, charts: tabCharts.map(chart => { const next = chart.config.type === 'filter' || noDataTypes(chart.config.type) ? null : update(chart); return next ? { ...chart, config: { ...chart.config, ...next, autoTitle: true } } : chart; }) });
       return <PropertyDrill label={t('批量设置')} value={t('应用到全部')}>
         <div className="field-row"><span>{t('图表类型')}</span><select aria-label={t('批量设置图表类型')} value="" disabled={!charts.length} onChange={event => { const type = event.target.value as ChartType; if (type) batch(() => ({ type })); }}><option value="">{t('应用到全部')}</option>{chartRegistry.filter(chart => chart.id !== 'filter').map(chart => <option key={chart.id} value={chart.id}>{chart.label}</option>)}</select></div>
         <div className="field-row"><span>{t('分组')}</span><select aria-label={t('批量设置 Legend 分组')} value="" disabled={!charts.length} onChange={event => { const value = event.target.value; if (!value) return; const field = value === '__none__' ? '' : value; batch(chart => legendTypes.includes(chart.config.type) && (!field || sourceOf(chart)?.schema.some(item => item.name === field)) ? { legendField: field } : null); }}><option value="">{t('应用到全部')}</option><option value="__none__">{t('不按字段分组')}</option>{legendFields.map(([field, label]) => <option key={field} value={field}>{label}</option>)}</select></div>
       </PropertyDrill>;
-    })()}{commentChart ? <CommentsPanel key={commentChart} reportId={id} chartId={commentChart} onClose={() => setCommentChart('')} onCount={count => setCommentCounts(previous => ({ ...previous, [commentChart]: count }))} /> : tile?.config.type === 'title' ? <>
+    })()}{commentChart ? <CommentsPanel key={commentChart} reportId={id} chartId={commentChart} onClose={() => setCommentChart('')} onCount={count => setCommentCounts(previous => ({ ...previous, [commentChart]: count }))} /> : tile?.config.type === 'experiment' ? <>
+      <h3>{t('实验结果设置')}</h3>
+      <label>{t('标题')}<input value={tile.config.title ?? t('实验结果')} onChange={event => patchConfig({ title: event.target.value })} /></label>
+      {descriptionEditor}
+      <ExperimentProperties config={tile.config} onChange={patchConfig} />
+    </> : tile?.config.type === 'title' ? <>
       <h3>{t('标题设置')}</h3>
       <label>{t('标题')}<input value={tile.config.title ?? t('标题')} onChange={event => patchConfig({ title: event.target.value })} /></label>
       {descriptionEditor}
@@ -1593,7 +1682,7 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
           if (!input.validity.valid) input.value = String(size);
           else if (input.valueAsNumber !== size) patchConfig({ titleFontSize: input.valueAsNumber });
         }} /></label>
-    </> : tile?.config.type === 'filter' ? <><h3>{t("筛选器配置")}</h3><FilterProperties config={tile.config} dataset={dataset} onChange={patchConfig} /><fieldset className="axis-settings filter-targets"><legend>{t('关联图表')}</legend><div className="filter-target-tree"><strong title={activeTab.name}>{activeTab.name}</strong>{tabCharts.some(chart => chart.config.type !== 'filter' && chart.config.type !== 'title') ? <ul><li>{(() => { const targets = tabCharts.filter(chart => chart.config.type !== 'filter' && chart.config.type !== 'title'), followed = (chart: Tile) => chart.followFilterIds ?? followedFilterIds(chart, tabCharts, datasets.find(item => item.id === chart.datasetId)); return <label><input type="checkbox" checked={targets.every(chart => followed(chart).includes(tile.id))} onChange={event => change({ ...doc, charts: tabCharts.map(chart => chart.config.type === 'filter' || chart.config.type === 'title' ? chart : { ...chart, followFilterIds: event.target.checked ? [...new Set([...followed(chart), tile.id])] : followed(chart).filter(value => value !== tile.id) }) })} /><span>{t('全部图表')}</span></label>; })()}</li>{tabCharts.filter(chart => chart.config.type !== 'filter' && chart.config.type !== 'title').sort((a, b) => a.y - b.y || a.x - b.x).map(chart => { const source = datasets.find(item => item.id === chart.datasetId), followed = chart.followFilterIds ?? followedFilterIds(chart, tabCharts, source); return <li key={chart.id}><label><input type="checkbox" checked={followed.includes(tile.id)} onChange={event => setChartFilters(chart, event.target.checked ? [...followed, tile.id] : followed.filter(value => value !== tile.id))} /><span title={chartTitle(chart.config, source)}>{chartTitle(chart.config, source) || t('未命名图表')}</span></label>{!filterMatchesChart(chart, tile, source) && <small>{t('（图表数据集没有该筛选字段，暂不生效）')}</small>}</li>; })}</ul> : <small>{t('当前页面没有图表')}</small>}</div></fieldset></> : tile ? <><h3>{t("图表配置")}</h3><label>{t('已关联数据集')}<select value={tile.datasetId} onChange={event => selectDataset(event.target.value)}>{datasets.filter(source => importedIds.includes(source.id) && !source.baseline_values && !Object.keys(source.annotation_fields || {}).length).map(source => <option key={source.id} value={source.id}>{source.name}</option>)}</select></label><label>{t("图表标题")}<input aria-label={t("图表标题")} value={chartTitle(tile.config, dataset)} onChange={e => patchConfig({ title: e.target.value, autoTitle: false })} /></label>{descriptionEditor}<fieldset className="axis-settings chart-type-settings"><legend>{t("图表类型")}</legend><select aria-label={t('图表类型')} value={tile.config.type} onChange={event => patchConfig({ type: event.target.value as ChartConfig['type'] })}>{chartRegistry.map(chart => <option key={chart.id} value={chart.id}>{chart.label}</option>)}</select></fieldset><fieldset className="axis-settings"><legend>{t('跟随筛选器')}</legend>
+    </> : tile?.config.type === 'filter' ? <><h3>{t("筛选器配置")}</h3><FilterProperties config={tile.config} dataset={dataset} onChange={patchConfig} /><fieldset className="axis-settings filter-targets"><legend>{t('关联图表')}</legend><div className="filter-target-tree"><strong title={activeTab.name}>{activeTab.name}</strong>{tabCharts.some(chart => chart.config.type !== 'filter' && !noDataTypes(chart.config.type)) ? <ul><li>{(() => { const targets = tabCharts.filter(chart => chart.config.type !== 'filter' && !noDataTypes(chart.config.type)), followed = (chart: Tile) => chart.followFilterIds ?? followedFilterIds(chart, tabCharts, datasets.find(item => item.id === chart.datasetId)); return <label><input type="checkbox" checked={targets.every(chart => followed(chart).includes(tile.id))} onChange={event => change({ ...doc, charts: tabCharts.map(chart => chart.config.type === 'filter' || noDataTypes(chart.config.type) ? chart : { ...chart, followFilterIds: event.target.checked ? [...new Set([...followed(chart), tile.id])] : followed(chart).filter(value => value !== tile.id) }) })} /><span>{t('全部图表')}</span></label>; })()}</li>{tabCharts.filter(chart => chart.config.type !== 'filter' && !noDataTypes(chart.config.type)).sort((a, b) => a.y - b.y || a.x - b.x).map(chart => { const source = datasets.find(item => item.id === chart.datasetId), followed = chart.followFilterIds ?? followedFilterIds(chart, tabCharts, source); return <li key={chart.id}><label><input type="checkbox" checked={followed.includes(tile.id)} onChange={event => setChartFilters(chart, event.target.checked ? [...followed, tile.id] : followed.filter(value => value !== tile.id))} /><span title={chartTitle(chart.config, source)}>{chartTitle(chart.config, source) || t('未命名图表')}</span></label>{!filterMatchesChart(chart, tile, source) && <small>{t('（图表数据集没有该筛选字段，暂不生效）')}</small>}</li>; })}</ul> : <small>{t('当前页面没有图表')}</small>}</div></fieldset></> : tile ? <><h3>{t("图表配置")}</h3><label>{t('已关联数据集')}<select value={tile.datasetId} onChange={event => selectDataset(event.target.value)}>{datasets.filter(source => importedIds.includes(source.id) && !source.baseline_values && !Object.keys(source.annotation_fields || {}).length).map(source => <option key={source.id} value={source.id}>{source.name}</option>)}</select></label><label>{t("图表标题")}<input aria-label={t("图表标题")} value={chartTitle(tile.config, dataset)} onChange={e => patchConfig({ title: e.target.value, autoTitle: false })} /></label>{descriptionEditor}<fieldset className="axis-settings chart-type-settings"><legend>{t("图表类型")}</legend><select aria-label={t('图表类型')} value={tile.config.type} onChange={event => patchConfig({ type: event.target.value as ChartConfig['type'] })}>{chartRegistry.map(chart => <option key={chart.id} value={chart.id}>{chart.label}</option>)}</select></fieldset><fieldset className="axis-settings"><legend>{t('跟随筛选器')}</legend>
       <label>{t('跟随方式')}<select aria-label={t('跟随方式')} value={tile.followFilterIds === undefined ? 'nearest' : tile.followFilterIds.length ? 'selected' : 'none'} onChange={event => patchTile({ followFilterIds: event.target.value === 'nearest' ? undefined : event.target.value === 'none' ? [] : filterIds.length ? filterIds : pageFilters.slice(0, 1).map(filter => filter.id) })}>
         <option value="nearest">{t('上方最近的筛选器')}</option><option value="none">{t('不跟随')}</option><option value="selected">{t('指定筛选器')}</option>
       </select></label>
@@ -1613,10 +1702,8 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
     </fieldset>}{annotationSources.length > 0 && <><div className="field-row"><label><input type="checkbox" checked={!!tile.config.showAnnotations} onChange={event => patchConfig({ showAnnotations: event.target.checked })} />{t('标注')}</label><select aria-label={t('标注样式')} disabled={!tile.config.showAnnotations} value={tile.config.annotationStyle || 'range'} onChange={event => patchConfig({ annotationStyle: event.target.value as ChartConfig['annotationStyle'] })}><option value="start">{t('竖线')}</option><option value="range">{t('区间')}</option></select></div>{tile.config.showAnnotations && annotationError && <p role="alert" className="source-error">{annotationError}</p>}</>}<label>{t("Legend / 系列分组")}<select aria-label={t("Legend 字段")} disabled={!['bar', 'line', 'area', 'mixed', 'scatter'].includes(tile.config.type)} value={tile.config.legendField || ''} onChange={e => patchConfig({ legendField: e.target.value })}><option value="">{t("不按字段分组")}</option>{dataset?.schema.filter(field => ['string', 'date'].includes(field.type)).map(field => <option key={field.name} value={field.name}>{field.display_name || field.name}</option>)}</select></label><label>{t("聚合")}<select value={tile.config.aggregation} onChange={e => patchConfig({ aggregation: e.target.value as ChartConfig['aggregation'] })}>{(['sum', 'avg', 'count', 'min', 'max', 'count_distinct'] as const).map(a => <option key={a} value={a}>{t(({ sum: '求和', avg: '平均值', count: '计数', min: '最小值', max: '最大值', count_distinct: '去重计数' })[a])}</option>)}</select></label><label>{t("排序")}<select value={chartSort(tile.config)} onChange={e => patchConfig({ sort: e.target.value })}><option value="none">{t("原顺序")}</option><option value="desc">{t("指标降序")}</option><option value="asc">{t("指标升序")}</option></select></label>{(tile.config.measures || [tile.config.measure, tile.config.secondMeasure].filter(Boolean)).length > 1 && <label>{t('排序指标')}<select value={(tile.config.measures || [tile.config.measure, tile.config.secondMeasure]).includes(tile.config.sortMeasure) ? tile.config.sortMeasure : tile.config.measure} onChange={event => patchConfig({ sortMeasure: event.target.value })}>{(tile.config.measures || [tile.config.measure, tile.config.secondMeasure]).filter(Boolean).map(field => <option key={field} value={field}>{dataset?.schema.find(source => source.name === field)?.display_name || field}</option>)}</select></label>}<ValueFiltersEditor key={'value-filters-' + tile.id} config={tile.config} dataset={dataset} onChange={patchConfig} /><PropertyDrill key={'top-n-' + tile.id} label={t("Top N / 最大结果")} value={tile.config.limit ?? t('不限制')}><label>{t('最大结果数')}<input type="number" min={1} max={10000} step={1} value={tile.config.limit ?? ''} placeholder={t('不限制')} onChange={event => { const value = event.target.valueAsNumber; if (!event.target.value) patchConfig({ limit: undefined }); else if (Number.isInteger(value) && value >= 1 && value <= 10000) patchConfig({ limit: value }); }} /></label></PropertyDrill>{<label>{t('图例')}<select value={tile.config.legendAuto === false ? tile.config.legend ? 'show' : 'hide' : 'auto'} onChange={event => patchConfig({ legendAuto: event.target.value === 'auto', legend: event.target.value === 'show' })}><option value="auto">{t('自动')}</option><option value="show">{t('显示')}</option><option value="hide">{t('隐藏')}</option></select></label>}{['bar', 'line', 'area', 'mixed'].includes(tile.config.type) && tile.config.legendField && (tile.config.measures || [tile.config.measure, tile.config.secondMeasure].filter(Boolean)).length > 1 && <label>{t('第二图例')}<select value={tile.config.legendShade ? 'shade' : 'none'} onChange={event => patchConfig({ legendShade: event.target.value === 'shade' || undefined })}><option value="none">{t('不显示')}</option><option value="shade">{t('指标（颜色深浅）')}</option></select></label>}{tile.config.type === 'funnel' && <label>{t('图例方向')}<select value={tile.config.legendOrient || 'horizontal'} disabled={tile.config.legendAuto === false && !tile.config.legend} onChange={event => patchConfig({ legendOrient: event.target.value === 'vertical' ? 'vertical' : 'horizontal' })}><option value="horizontal">{t('横向')}</option><option value="vertical">{t('竖向')}</option></select></label>}{['bar', 'line', 'area', 'mixed', 'waterfall', 'histogram', 'boxplot', 'heatmap', 'scatter'].includes(tile.config.type) && <label><input type="checkbox" checked={!!tile.config.axisHover} onChange={event => patchConfig({ axisHover: event.target.checked })} />{t('\u60ac\u505c\u6574\u5217 / \u6574\u884c\u663e\u793a\u6570\u503c')}</label>}{(['labels', 'smooth' , 'stacked', 'horizontal', 'donut'] as const).map((key, i) => (tile.config.type === 'mixed' && (key === 'smooth' || key === 'stacked') || tile.config.type === 'candlestick' && ['smooth', 'stacked', 'horizontal', 'donut'].includes(key)) ? null : <label key={key}><input type="checkbox" checked={key === 'labels' ? tile.config.labels ?? true : !!tile.config[key]} onChange={e => patchConfig({ [key]: e.target.checked })} />{[t("数据标签"), t("平滑线"), t("堆叠"), t("横向"), t("环形")][i]}</label>)}{tile.config.type === 'map' && <label>{t("地图 GeoJSON")}<input type="file" accept=".json,.geojson" onChange={async e => { try { const f = e.target.files?.[0]; if (f) patchConfig({ mapGeoJSON: JSON.parse(await f.text()) }); } catch { setMessage(t("无效 GeoJSON")); } }} /></label>}</> : null}</div></aside>
     {deleted && deleted.session === session.current && <div className="delete-toast" data-testid="delete-toast" role="status"><span>{t("图表已删除")}</span><button onClick={restoreDeleted}>{t("撤销")}</button><small>{t("10 秒内可恢复")}</small></div>}
 
-    {showSettings && <main className="settings-page" aria-label={t("设置")}><nav className="settings-nav" aria-label={t('设置导航')}>{[
-        ['profile', '个人资料'], ['public-access', '报表对外访问'], ['connections', '连接关联'], ['theme', '主题配色'], ['formats', '数据格式'], ['display', '报表显示'], ['save', '保存'], ['language', '语言'], ['export', '导出'],
-      ].map(([id, label]) => <a key={id} href={'#settings-' + id} aria-current={settingsSection === id ? 'location' : undefined} onClick={event => { event.preventDefault(); setSettingsSection(id); }}>{t(label)}</a>)}</nav><div className="settings-content">
-      <header className="settings-heading"><h2>{t("设置")}</h2><button onClick={() => { setShowSettings(false); navigateTo(showReports ? '/reports' : panel === 'history' ? '/datasets' : panel in modulePaths ? modulePaths[panel as ModulePanel] : editorPath); }}>{t("返回画布")}</button></header>{settingsSection === 'public-access' && <PublicAccessSettings onMessage={setMessage} />}{settingsSection === 'profile' && <UserProfile onMessage={setMessage} />}{settingsSection === 'connections' && <ConnectionsSettings onMessage={setMessage} />}{settingsSection === 'theme' && <section id="settings-theme" className="settings-card"><h3>{t('\u4e3b\u9898\u914d\u8272')}</h3><div className="chart-palette">
+    {showSettings && <main className="settings-page" aria-label={t("设置")}><div className="settings-content">
+      <header className="settings-heading"><h2>{t("设置")}</h2><button onClick={() => { setShowSettings(false); navigateTo(settingsReturn.current || (showReports ? '/reports' : panel === 'history' ? '/datasets' : panel in modulePaths ? modulePaths[panel as ModulePanel] : editorPath)); }}>{t('返回')}</button></header>{settingsSection === 'public-access' && <PublicAccessSettings onMessage={setMessage} />}{settingsSection === 'profile' && <UserProfile onMessage={setMessage} />}{settingsSection === 'connections' && <ConnectionsSettings onMessage={setMessage} />}{settingsSection === 'theme' && <section id="settings-theme" className="settings-card"><h3>{t('\u4e3b\u9898\u914d\u8272')}</h3><div className="chart-palette">
       <div className="chart-palette-options">{[...chartPalettes, { id: 'random', label: '\u968f\u673a', colors: randomChartColors('preview').slice(0, 6) }].map(palette => <button type="button" key={palette.id} aria-label={t(palette.label)} aria-pressed={theme.palette === palette.id} className={theme.palette === palette.id ? 'selected' : ''} onClick={() => updateTheme({ palette: palette.id })}><span className="chart-palette-name">{t(palette.label)}</span><span className="chart-palette-strip">{palette.colors.map(color => <span key={color} style={{ backgroundColor: color }} />)}</span></button>)}</div>
       <details className="chart-palette-custom"><summary>{t('\u81ea\u5b9a\u4e49\u914d\u8272')}</summary><div className="chart-palette-colors">{chartColors({ type: 'bar', ...theme }).slice(0, 6).map((color, index) => <input key={index} type="color" aria-label={t('\u914d\u8272') + ' ' + (index + 1)} value={color} onChange={event => { const colors = chartColors({ type: 'bar', ...theme }).slice(0, 6); colors[index] = event.target.value; updateTheme({ palette: 'custom', colors }); }} />)}</div></details>
       <p>{t('\u968f\u673a\u914d\u8272\u5728\u540c\u4e00\u7ec4\u4ef6\u5185\u6bcf 64 \u4e2a\u989c\u8272\u5faa\u73af\uff0c\u8fde\u7eed 64 \u4e2a\u4e0d\u91cd\u590d')}</p></div></section>}

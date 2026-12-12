@@ -24,11 +24,20 @@ export function ChartView({ config, rows, page = 0, pageSize = 10, onPageChange,
     let axisFullLabel: ((value: unknown) => string) | undefined;
     const context = document.createElement('canvas').getContext('2d');
     if (context) context.font = '12px sans-serif';
+    const node = ref.current;
+    let width = 0, height = 0;
+    let registeredMap: ChartConfig['mapGeoJSON'];
     const update = () => {
-      if (!chart) return;
-      chart.resize();
+      if (!chart || !node.clientWidth || !node.clientHeight) { width = height = 0; return; }
+      if (width !== node.clientWidth || height !== node.clientHeight) {
+        width = node.clientWidth; height = node.clientHeight;
+        chart.resize();
+      }
       const { config, rows } = latest.current;
-      if (config.type === 'map' && config.mapGeoJSON) echarts.registerMap(mapName, config.mapGeoJSON as any);
+      if (config.type === 'map' && config.mapGeoJSON && registeredMap !== config.mapGeoJSON) {
+        echarts.registerMap(mapName, config.mapGeoJSON as any);
+        registeredMap = config.mapGeoJSON;
+      }
       // The "Reset" selector exists only while some series are hidden, so it never takes legend space otherwise.
       const partial = !!selected && Object.values(selected).some(value => !value);
       const option = optionFor(config, rows, mapName, { width: chart.getWidth(), height: chart.getHeight(), measureText: context ? text => context.measureText(text).width : undefined, legendReset: partial });
@@ -55,9 +64,11 @@ export function ChartView({ config, rows, page = 0, pageSize = 10, onPageChange,
       }
       chart.setOption(option, true);
     };
-    const observer = new ResizeObserver(update);
+    const observer = new ResizeObserver(() => {
+      if (width !== node.clientWidth || height !== node.clientHeight) update();
+    });
     try {
-      setError(''); chart = echarts.init(ref.current); updateChart.current = update; update(); observer.observe(ref.current);
+      setError(''); chart = echarts.init(node); updateChart.current = update; observer.observe(node);
       chart.on('legendselectchanged', (event: any) => {
         if (legendGroups) {
           // Each legend works on its own: the first click on a fully shown legend keeps only that entry, later clicks

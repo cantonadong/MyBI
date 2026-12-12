@@ -26,3 +26,8 @@ dev规范.txt
 libmyquery_core.so
 libmyquery_core.so.tmp
 MyBI公司服务器登录.txt
+
+/experiments/
+/experiment-sources/
+/experiment-entities/
+/metrics/

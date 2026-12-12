@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, or_, select
 
 from ..db import SessionLocal
+from ..experiments.models import Experiment, ExperimentPermission, ExperimentEvent
 from ..models import Dashboard, Department, DirectoryUser, Portal, PublishedDashboard, ReportPermission, Role, UserProfile
 from ..storage import resource_identity
 
@@ -290,12 +291,43 @@ class PermissionBody(BaseModel):
     user_ids: list[str] = Field(default_factory=list, max_length=5000)
 
 
-def permission_payload(report: Dashboard, permission: ReportPermission | None, session, roles):
+def permission_payload(report: Dashboard, permission: ReportPermission | ExperimentPermission | None, session, roles, kind='report'):
     role_ids = [identity for identity in (permission.role_ids if permission else []) if identity in roles]
-    return {'report_id': report.id, 'local_id': resource_identity('report', report.id, session).number, 'report_name': report.name,
-            'published': session.get(PublishedDashboard, report.id) is not None,
+    return {'report_id': report.id, 'local_id': resource_identity(kind, report.id, session).number, 'report_name': report.name,
+            'published': kind == 'experiment' or session.get(PublishedDashboard, report.id) is not None,
             'roles': [{'id': identity, 'name': roles[identity]} for identity in role_ids],
             'users': users_by_id(session, permission.user_ids if permission else [])}
+
+
+@router.get('/experiment-permissions')
+def experiment_permissions():
+    with SessionLocal.begin() as session:
+        roles = {r.id: r.name for r in session.scalars(select(Role))}
+        permissions = {p.id: p for p in session.scalars(select(ExperimentPermission))}
+        return [permission_payload(item, permissions.get(item.id), session, roles, 'experiment')
+                for item in session.scalars(select(Experiment).order_by(Experiment.name))]
+
+
+@router.put('/experiment-permissions/{experiment_id}')
+def save_experiment_permission(experiment_id: str, body: PermissionBody):
+    with SessionLocal.begin() as session:
+        item = session.get(Experiment, experiment_id)
+        if not item:
+            raise HTTPException(404, '实验不存在')
+        roles = {r.id: r.name for r in session.scalars(select(Role))}
+        users = set(session.scalars(select(DirectoryUser.id).where(DirectoryUser.id.in_(body.user_ids))))
+        if set(body.role_ids) - roles.keys() or set(body.user_ids) - users:
+            raise HTTPException(422, '角色或用户不存在')
+        perm = session.get(ExperimentPermission, item.id)
+        if not perm:
+            perm = ExperimentPermission(id=item.id, version=1)
+            session.add(perm)
+        else:
+            perm.version += 1
+        perm.role_ids, perm.user_ids = list(dict.fromkeys(body.role_ids)), list(dict.fromkeys(body.user_ids))
+        session.add(ExperimentEvent(experiment_id=item.id, actor=current_account(session).username, kind='permissions'))
+        session.flush()
+        return permission_payload(item, perm, session, roles, 'experiment')
 
 
 @router.get('/report-permissions')
@@ -372,6 +404,22 @@ def save_portal(portal_id: str, body: PortalBody):
             raise HTTPException(404, 'Portal 不存在')
         portal.name, portal.report_ids = body.name, list(dict.fromkeys(body.report_ids))
         return portal_payload(portal, session)
+
+
+@router.post('/portals/{portal_id}/reports/{report_id}')
+def append_published_report(portal_id: str, report_id: str):
+    with SessionLocal.begin() as session:
+        portal = session.get(Portal, portal_id, with_for_update=True)
+        if not portal:
+            raise HTTPException(404, 'Portal 不存在')
+        if not session.get(PublishedDashboard, report_id) or not session.get(Dashboard, report_id):
+            raise HTTPException(404, '报表未发布或已删除')
+        ids = portal.report_ids or []
+        if report_id not in ids:
+            if len(ids) >= 1000:
+                raise HTTPException(409, '门户最多可添加 1000 份报表')
+            portal.report_ids = [*ids, report_id]
+        return {'id': portal.id, 'name': portal.name}
 
 
 @router.delete('/portals/{portal_id}', status_code=204)

@@ -10,23 +10,24 @@ from decimal import Decimal
 from threading import BoundedSemaphore, Timer
 from uuid import uuid4
 from typing import Literal
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field, TypeAdapter, model_validator
 from sqlalchemy import select, update, delete, or_
-from sqlalchemy.orm import object_session
+from sqlalchemy.orm import load_only, object_session
 
 from ..db import SessionLocal
 from ..imports.delimited import parse_delimited, _value, infer_formats
 from ..imports.excel import read_workbook
-from ..models import Dataset, DatasetSnapshot, Dashboard, PublishedDashboard, DynamicSource
+from ..models import ResourceIdentity, Dataset, DatasetSnapshot, Dashboard, PublishedDashboard, DynamicSource
 from ..settings import settings
 from ..expressions import compile_expression
-from ..storage import dataset_dir, dataset_manifest_path, write_dataset, rollback_files, resource_metadata
+from ..storage import identity_metadata, dataset_dir, dataset_manifest_path, write_dataset, rollback_files, resource_metadata
 from ..folder_sync import synchronize_folders
 
 router = APIRouter(prefix="/api")
@@ -75,10 +76,12 @@ def convert_preview(preview, overrides, renames=None, field_order=None, confirm_
     if field_order:
         if len(field_order) != len(set(field_order)) or not set(field_order).issubset(preview.headers):
             raise ValueError('Field order must contain valid unique fields')
-        indices = [preview.headers.index(name) for name in field_order]
+        positions = {name: i for i, name in enumerate(preview.headers)}
+        indices = [positions[name] for name in field_order]
         if not annotation_fields:
             indices.sort(key=lambda index: overrides.get(preview.fields[index].name, preview.fields[index].type) in {'number', 'integer'})
-        preview = TabularPreview([preview.headers[i] for i in indices], [[row[i] for i in indices] for row in preview.rows], [preview.fields[i] for i in indices], [[row[i] for i in indices] for row in preview.raw_rows] if preview.raw_rows is not None else None)
+        if indices != list(range(len(preview.headers))):
+            preview = TabularPreview([preview.headers[i] for i in indices], [[row[i] for i in indices] for row in preview.rows], [preview.fields[i] for i in indices], [[row[i] for i in indices] for row in preview.raw_rows] if preview.raw_rows is not None else None)
     renames = renames or {}
     names = [renames.get(field.name, field.name).strip() for field in preview.fields]
     if annotation_fields:
@@ -88,11 +91,12 @@ def convert_preview(preview, overrides, renames=None, field_order=None, confirm_
     fields = [Column(names[index], overrides.get(field.name, field.type)) for index, field in enumerate(preview.fields)]
     if any(field.type not in {'string', 'number', 'integer', 'date'} for field in fields):
         raise ValueError('Unsupported column type')
+    bounds = {annotation_fields[role] for role in ('start', 'end') if role in (annotation_fields or {})}
     def convert(value, kind, field_name):
         if value is None:
             return None
         # Annotation start / end (date or numeric) accept NULL for an open-ended span.
-        if annotation_fields and kind != 'string' and field_name in {annotation_fields[role] for role in ('start', 'end') if role in annotation_fields} and isinstance(value, str) and value.strip().upper() in {'NULL', '[NULL]', '\\N'}:
+        if kind != 'string' and field_name in bounds and isinstance(value, str) and value.strip().upper() in {'NULL', '[NULL]', '\\N'}:
             return None
         if kind == 'string':
             return str(value)
@@ -138,6 +142,10 @@ def convert_preview(preview, overrides, renames=None, field_order=None, confirm_
             except ValueError as error:
                 raise ValueError(f'字段“{field_name}”的值“{value}”无法转换为日期。请使用 YYYY-MM-DD 格式（例如 2026-10-28），或将该字段改为文本或数值类型。') from error
         raise ValueError('Unsupported column type')
+    display_kinds = []
+    for field in fields:
+        display = (formats or {}).get(field.name)
+        display_kinds.append(display.kind if isinstance(display, DisplayUpdate) else (display or {}).get('kind'))
     issues = {}
     rows = []
     for row_index, row in enumerate(preview.rows):
@@ -146,8 +154,7 @@ def convert_preview(preview, overrides, renames=None, field_order=None, confirm_
             field = fields[index]
             raw = preview.raw_rows[row_index][index] if field.type == 'string' and preview.raw_rows and value is not None else value
             try:
-                display = (formats or {}).get(field.name)
-                display_kind = display.kind if isinstance(display, DisplayUpdate) else (display or {}).get('kind')
+                display_kind = display_kinds[index]
                 result = convert(raw, 'number' if field.type == 'integer' and display_kind == 'decimal' else field.type, field.name)
                 if display_kind == 'integer':
                     convert(result, 'integer', field.name)
@@ -232,7 +239,7 @@ def annotation_bound(value):
     return annotation_date(value).isoformat()
 
 
-def annotation_rows(headers, rows, fields):
+def annotation_rows(headers, rows, fields, *, validate_only=False):
     if not {'start', 'label'} <= set(fields) or not set(fields) <= {'start', 'end', 'label', 'comment'} or len(fields) != len(set(fields.values())) or set(fields.values()) != set(headers):
         raise HTTPException(422, '标注必须包含标签和开始列，可选结束、补充说明列')
     indices = {role: headers.index(name) for role, name in fields.items()}
@@ -260,7 +267,8 @@ def annotation_rows(headers, rows, fields):
             raise HTTPException(422, '标注标签不能为空')
         if item['start'] is not None and item['end'] is not None and item['start'] > item['end']:
             raise HTTPException(422, '标注开始不能晚于结束')
-        result.append({**item, 'label': str(label), **({'comment': str(row[indices['comment']] or '')} if 'comment' in indices else {})})
+        if not validate_only:
+            result.append({**item, 'label': str(label), **({'comment': str(row[indices['comment']] or '')} if 'comment' in indices else {})})
     return result
 
 
@@ -329,13 +337,18 @@ def snapshot_path(snapshot: DatasetSnapshot) -> str:
     return str(local) if not original.is_file() and local.is_file() else snapshot.storage_uri
 
 
-def dataset_payload(dataset: Dataset, snapshot: DatasetSnapshot) -> dict:
-    arrow_schema = pq.read_schema(snapshot_path(snapshot))
-    metadata = arrow_schema.metadata or {}
+def snapshot_formats(snapshot, arrow_schema):
     formats = {}
     for field in snapshot.schema_json:
         kind = ('integer' if pa.types.is_integer(arrow_schema.field(field['name']).type) else 'decimal') if field['type'] in {'number', 'integer'} else 'text'
         formats[field['name']] = field.get('display', {'kind': kind, 'format': 'number', 'decimals': 0 if kind == 'integer' else 1})
+    return formats
+
+
+def dataset_payload(dataset: Dataset, snapshot: DatasetSnapshot, *, identity=None, source=...) -> dict:
+    arrow_schema = pq.read_schema(snapshot_path(snapshot))
+    metadata = arrow_schema.metadata or {}
+    formats = snapshot_formats(snapshot, arrow_schema)
     result = {"id": dataset.id, "name": dataset.name, "snapshot_id": snapshot.id, "row_count": snapshot.row_count, "schema": [{"name": f['name'], "type": f['type'], "display_name": f.get('display_name', f['name'])} for f in snapshot.schema_json], "field_formats": formats, "version": dataset.version, "data_as_of": snapshot.created_at.replace(tzinfo=timezone.utc).isoformat(), "import_method": metadata.get(b'import_method', b'').decode() or None, "filename": metadata.get(b'filename', b'').decode() or None}
     if metadata.get(b'baseline') == b'true':
         columns = [field['name'] for field in snapshot.schema_json if field['type'] in {'number', 'integer'}]
@@ -359,23 +372,48 @@ def dataset_payload(dataset: Dataset, snapshot: DatasetSnapshot) -> dict:
         result['baseline_values'] = rows
         result['baseline_labels'] = labels
     result['annotation_merge'] = any(field.get('annotation_merge') for field in snapshot.schema_json)
+    if snapshot.schema_json and 'derived' in snapshot.schema_json[-1]:
+        result['derived'] = snapshot.schema_json[-1]['derived']
     result['annotation_fields'] = {field['annotation_role']: field['name'] for field in snapshot.schema_json if field.get('annotation_role')}
-    result.update(resource_metadata('dataset', dataset.id, object_session(dataset)))
+    result.update(identity_metadata(identity) if identity else resource_metadata('dataset', dataset.id, object_session(dataset)))
     result['updated_at'] = result['updated_at'] or result['data_as_of']
     result['storage_path'] = f"datasets/{dataset.id}/{result['fingerprint']}.json"
-    with SessionLocal() as session:
-        source = session.get(DynamicSource, dataset.id)
-        if source:
-            from ..dynamic import utc_iso
-            result['dynamic'] = {'duration_seconds': source.duration_seconds, 'last_run_at': utc_iso(source.last_run_at), 'next_run_at': utc_iso(source.next_run_at), 'last_error': source.last_error, 'schedule': source.schedule, 'refreshing': bool(source.lease_token)}
+    if source is ...:
+        current = object_session(dataset)
+        with (nullcontext(current) if current else SessionLocal()) as session:
+            source = session.execute(select(*status_columns()).where(DynamicSource.dataset_id == dataset.id)).first()
+    if source:
+        result['dynamic'] = dynamic_status(source)
     return result
 
 
 
+def dynamic_status(source):
+    from ..dynamic import utc_iso
+    return {'duration_seconds': source.duration_seconds, 'last_run_at': utc_iso(source.last_run_at),
+            'next_run_at': utc_iso(source.next_run_at), 'last_error': source.last_error,
+            'schedule': source.schedule, 'refreshing': bool(source.lease_token)}
+
+
+def status_columns():
+    return (DynamicSource.duration_seconds, DynamicSource.last_run_at, DynamicSource.next_run_at,
+            DynamicSource.last_error, DynamicSource.schedule, DynamicSource.lease_token)
+
+
+@router.post('/datasets/refresh-status')
+def refresh_status(ids: list[str]):
+    with SessionLocal() as session:
+        query = (select(Dataset.id, Dataset.version, Dataset.current_snapshot_id, *status_columns())
+                 .join(DynamicSource, DynamicSource.dataset_id == Dataset.id).where(Dataset.id.in_(ids)))
+        return {row.id: {'version': row.version, 'snapshot_id': row.current_snapshot_id, 'dynamic': dynamic_status(row)}
+                for row in session.execute(query)}
+
+
 def table_for_preview(preview):
-    columns = {field.name: [row[index] if index < len(row) else None for row in preview.rows] for index, field in enumerate(preview.fields)}
     arrays = {}
-    for field, values in columns.items():
+    for index, column in enumerate(preview.fields):
+        field = column.name
+        values = [row[index] if index < len(row) else None for row in preview.rows]
         try:
             arrays[field] = pa.array(values)
         except (pa.ArrowInvalid, pa.ArrowTypeError):
@@ -383,13 +421,15 @@ def table_for_preview(preview):
     return pa.table(arrays)
 
 
-def publish(name: str, preview, import_method: str = 'paste', filename: str | None = None, formats: dict | None = None, dataset_id: str | None = None, version: int | None = None, identity: str | None = None, on_publish=None, annotation_fields: dict | None = None, annotation_merge: bool | None = None, baseline: bool | None = None) -> dict:
+def publish(name: str, preview, import_method: str = 'paste', filename: str | None = None, formats: dict | None = None, dataset_id: str | None = None, version: int | None = None, identity: str | None = None, on_publish=None, annotation_fields: dict | None = None, annotation_merge: bool | None = None, baseline: bool | None = None, arrow_table: pa.Table | None = None) -> dict:
     previous_fields = {}
     if dataset_id:
         existing, previous = get_pair(dataset_id)
         if existing.version != version:
             raise HTTPException(409, '数据集已被修改，请重新打开字段配置后再试')
         previous_fields = {field['name']: field for field in previous.schema_json}
+        if previous.schema_json[-1].get('derived') and import_method != 'derived':
+            raise HTTPException(409, '请在衍生指标中修改字段')
         if baseline is None:
             baseline = (pq.read_schema(snapshot_path(previous)).metadata or {}).get(b'baseline') == b'true'
     if annotation_fields is None:
@@ -432,10 +472,13 @@ def publish(name: str, preview, import_method: str = 'paste', filename: str | No
     metadata = {b'import_method': import_method.encode(), b'filename': (filename or '').encode()}
     if baseline:
         numeric_columns = [index for index, field in enumerate(preview.fields) if field.type in {'number', 'integer'}]
-        if import_method == 'dynamic' or annotation_fields or not any(row[index] is not None for row in preview.rows for index in numeric_columns):
+        has_value = (any(arrow_table.column(i).null_count < arrow_table.num_rows for i in numeric_columns)
+                     if arrow_table is not None else any(row[i] is not None for row in preview.rows for i in numeric_columns))
+        if import_method == 'dynamic' or annotation_fields or not has_value:
             raise HTTPException(422, '静态基准至少需要一个有效数值')
         metadata[b'baseline'] = b'true'
-    table = table_for_preview(preview).replace_schema_metadata(metadata)
+    table = (arrow_table if arrow_table is not None else table_for_preview(preview)).replace_schema_metadata(metadata)
+    row_count = table.num_rows if arrow_table is not None else len(preview.rows)
     identity = dataset_id or identity or str(uuid4())
     snapshot_id = str(uuid4())
     root = dataset_dir(identity) / 'snapshots'
@@ -444,7 +487,7 @@ def publish(name: str, preview, import_method: str = 'paste', filename: str | No
     published = root / f'{snapshot_id}.parquet'
     try:
         pq.write_table(table, candidate)
-        if pq.read_metadata(candidate).num_rows != len(preview.rows):
+        if pq.read_metadata(candidate).num_rows != row_count:
             raise ValueError("Snapshot row count validation failed")
         candidate.replace(published)
         with ExitStack() as files, SessionLocal.begin() as session:
@@ -454,7 +497,7 @@ def publish(name: str, preview, import_method: str = 'paste', filename: str | No
             schema = []
             for field in preview.fields:
                 schema.append({'name': field.name, 'type': field.type, 'display': displays[field.name], 'display_name': previous_fields.get(field.name, {}).get('display_name', field.name), 'annotation_merge': annotation_merge, 'annotation_role': next((role for role, name in annotation_fields.items() if name == field.name), None)})
-            snapshot = DatasetSnapshot(id=snapshot_id, dataset_id=dataset.id, schema_json=schema, row_count=len(preview.rows), storage_uri=str(published.resolve()))
+            snapshot = DatasetSnapshot(id=snapshot_id, dataset_id=dataset.id, schema_json=schema, row_count=row_count, storage_uri=str(published.resolve()))
             session.add(snapshot); session.flush()
             if dataset_id:
                 result = session.execute(update(Dataset).where(Dataset.id == dataset_id, Dataset.version == version).values(name=name, version=Dataset.version + 1, current_snapshot_id=snapshot.id))
@@ -485,17 +528,27 @@ def prune_snapshots(session, dataset_id: str, current_id: str) -> list[Path]:
     def day(item):
         created = item.created_at if item.created_at.tzinfo else item.created_at.replace(tzinfo=timezone.utc)
         return created.astimezone().date()
-    items = sorted(session.scalars(select(DatasetSnapshot).where(DatasetSnapshot.dataset_id == dataset_id)), key=lambda item: (item.created_at.replace(tzinfo=None), item.id), reverse=True)
-    kept, days = set(), []
+    query = (select(DatasetSnapshot).where(DatasetSnapshot.dataset_id == dataset_id)
+             .options(load_only(DatasetSnapshot.id, DatasetSnapshot.dataset_id, DatasetSnapshot.created_at, DatasetSnapshot.storage_uri)))
+    items = sorted(session.scalars(query), key=lambda item: (item.created_at.replace(tzinfo=None), item.id), reverse=True)
+    kept, days = set(), set()
     for item in items:
-        if day(item) not in days:
-            days.append(day(item))
-            if len(days) <= SNAPSHOT_DAYS:
-                kept.add(item.id)
+        created = day(item)
+        if created not in days:
+            days.add(created)
+            kept.add(item.id)
+            if len(days) == SNAPSHOT_DAYS:
+                break
     stale = [item for item in items if item.id not in kept and item.id != current_id]
-    if stale:
-        pinned = ' '.join(json.dumps(document) for model in (Dashboard, PublishedDashboard) for document in session.scalars(select(model.document)))
-        stale = [item for item in stale if item.id not in pinned]
+    for model in (Dashboard, PublishedDashboard):
+        if not stale:
+            break
+        with session.execute(select(model.document).execution_options(yield_per=1)) as documents:
+            for document in documents.scalars():
+                text = json.dumps(document)
+                stale = [item for item in stale if item.id not in text]
+                if not stale:
+                    break
     paths = [Path(snapshot_path(item)) for item in stale]
     for item in stale:
         session.delete(item)
@@ -562,8 +615,7 @@ def saved_datasets():
         for document in session.scalars(select(Dashboard.document)):
             ids.update(source['id'] for source in document.get('datasets', []) if source.get('id'))
             ids.update(chart['datasetId'] for chart in document.get('charts', []) if chart.get('datasetId'))
-        pairs = session.execute(select(Dataset, DatasetSnapshot).join(DatasetSnapshot, Dataset.current_snapshot_id == DatasetSnapshot.id).where(Dataset.id.in_(ids), DatasetSnapshot.status == 'SUCCEEDED').order_by(Dataset.name, Dataset.id))
-        return [dataset_payload(*pair) for pair in pairs]
+        return dataset_list(session, ids)
 
 
 @router.get("/datasets/{dataset_id}")
@@ -576,18 +628,44 @@ def get_dataset(dataset_id: str) -> dict:
 def list_datasets():
     synchronize_folders()
     with SessionLocal() as session:
-        items = [dataset_payload(item, session.get(DatasetSnapshot, item.current_snapshot_id)) for item in session.scalars(select(Dataset)) if item.current_snapshot_id]
-        return sorted(items, key=lambda item: item['updated_at'] or '', reverse=True)
+        return sorted(dataset_list(session), key=lambda item: item['updated_at'] or '', reverse=True)
+
+
+def dataset_list(session, ids=None):
+    query = (select(Dataset, DatasetSnapshot, ResourceIdentity, DynamicSource.dataset_id, *status_columns())
+             .select_from(Dataset)
+             .join(DatasetSnapshot, DatasetSnapshot.id == Dataset.current_snapshot_id)
+             .outerjoin(ResourceIdentity, (ResourceIdentity.kind == 'dataset') & (ResourceIdentity.resource_id == Dataset.id))
+             .outerjoin(DynamicSource, DynamicSource.dataset_id == Dataset.id))
+    if ids is not None:
+        query = query.where(Dataset.id.in_(ids), DatasetSnapshot.status == 'SUCCEEDED').order_by(Dataset.name, Dataset.id)
+    return [dataset_payload(row.Dataset, row.DatasetSnapshot, identity=row.ResourceIdentity,
+                            source=row if row.dataset_id else None)
+            for row in session.execute(query)]
+
+
+def derived_references(session, dataset_id):
+    query = select(Dataset.id, Dataset.name, DatasetSnapshot.schema_json).join(
+        DatasetSnapshot, Dataset.current_snapshot_id == DatasetSnapshot.id)
+    for key, name, schema in session.execute(query):
+        spec = schema[-1].get('derived') if schema else None
+        if spec and dataset_id in (spec['a']['id'], spec['b']['id']):
+            yield {'kind': 'derived', 'report_id': key, 'report_name': name, 'chart_title': spec['metric']}
 
 
 @router.delete('/datasets/{dataset_id}', status_code=204)
 def delete_dataset(dataset_id: str, confirm_references: bool = False):
+    from ..experiments.models import ExperimentSource
     from datetime import datetime
     import shutil
     with SessionLocal.begin() as session:
         item = session.get(Dataset, dataset_id)
         if not item:
             raise HTTPException(404, 'Dataset not found')
+        if session.scalar(select(ExperimentSource.id).where(ExperimentSource.dataset_id == dataset_id).limit(1)):
+            raise HTTPException(409, '数据集正在被实验来源使用，请先解除引用')
+        if next(derived_references(session, dataset_id), None):
+            raise HTTPException(409, '数据集正在被衍生指标使用，请先解除引用')
         for model in (Dashboard, PublishedDashboard):
             for report in session.scalars(select(model)):
                 document = report.document
@@ -615,7 +693,7 @@ def dataset_references(dataset_id: str):
     with SessionLocal() as session:
         if not session.get(Dataset, dataset_id):
             raise HTTPException(404, 'Dataset not found')
-        references = []
+        references = list(derived_references(session, dataset_id))
         seen = set()
         for model in (Dashboard, PublishedDashboard):
             for report in session.scalars(select(model).order_by(model.name, model.id)):
@@ -689,6 +767,8 @@ def update_fields(dataset_id: str, request: FieldsUpdate) -> dict:
     if any(not ((types[name] in {'number', 'integer'} and display.kind != 'text' and display.dateFormat is None and (display.valueLabels is None or types[name] == 'integer')) or (types[name] in {'string', 'date'} and display.kind == 'text' and (display.valueLabels is not None or display.dateFormat is not None) and (types[name] == 'date' or display.dateFormat is None))) for name, display in request.formats.items()):
         raise HTTPException(422, '显示格式与字段类型不匹配')
     changed_types = {name: kind for name, kind in types.items() if kind != fields[name]}
+    if snapshot.schema_json[-1].get('derived') and (changed_types or kept_fields != list(fields) or request.annotation_fields):
+        raise HTTPException(422, '请在衍生指标中修改字段')
     review_types = {**changed_types, **{name: 'integer' for name, display in request.formats.items() if display.kind == 'integer'}}
     if review_types and not request.confirm_conversion:
         issues = {}
@@ -710,21 +790,28 @@ def update_fields(dataset_id: str, request: FieldsUpdate) -> dict:
         if issues:
             raise HTTPException(422, detail={'code': 'type_conversion_required', 'fields': list(issues.values())})
     annotation_fields = request.annotation_fields if request.annotation_fields is not None else {field['annotation_role']: field['name'] for field in snapshot.schema_json if field.get('annotation_role')}
-    if annotation_fields:
-        annotation_rows(kept_fields, [], annotation_fields)
-        with query_slots, pq.ParquetFile(snapshot_path(snapshot)) as parquet:
-            for batch in parquet.iter_batches(batch_size=65536, columns=kept_fields):
-                annotation_rows(kept_fields, [[row[name] for name in kept_fields] for row in batch.to_pylist()], annotation_fields)
-    formats = dataset_payload(dataset, snapshot)['field_formats']
+    republish = len(kept_fields) < len(fields) or (annotation_fields and request.annotation_merge is not None)
+    path = snapshot_path(snapshot)
+    if annotation_fields and not republish:
+        with query_slots, pq.ParquetFile(path) as parquet:
+            rows = (row for batch in parquet.iter_batches(batch_size=8192, columns=kept_fields)
+                    for row in zip(*(batch.column(name).to_pylist() for name in kept_fields)))
+            annotation_rows(kept_fields, rows, annotation_fields, validate_only=True)
+    arrow_schema = pq.read_schema(path)
+    formats = snapshot_formats(snapshot, arrow_schema)
     for name, kind in changed_types.items():
         formats[name] = {'kind': 'integer' if kind == 'integer' else 'decimal' if kind == 'number' else 'text', 'format': 'number', 'decimals': 0 if kind == 'integer' else 1}
     for name, display in request.formats.items():
         formats[name] = {**formats[name], **display.model_dump(exclude_none=True)}
-    if len(kept_fields) < len(fields) or annotation_fields and request.annotation_merge is not None:
+    if republish:
+        metadata = arrow_schema.metadata or {}
         with query_slots:
-            table = pq.read_table(snapshot_path(snapshot), columns=kept_fields)
-        metadata = table.schema.metadata or {}
-        preview = TabularPreview(kept_fields, [[row[name] for name in kept_fields] for row in table.to_pylist()], [Column(name, types[name]) for name in kept_fields])
+            table = pq.read_table(path, columns=kept_fields)
+        # Only annotations need all rows in Python. Display inference samples the first row.
+        sample = table if annotation_fields else table.slice(0, 1)
+        rows = [list(row) for batch in sample.to_batches(max_chunksize=8192)
+                for row in zip(*(batch.column(name).to_pylist() for name in kept_fields))]
+        preview = TabularPreview(kept_fields, rows, [Column(name, types[name]) for name in kept_fields])
         displays = {name: formats[name] for name in kept_fields if types[name] in {'number', 'integer'} or formats[name].get('dateFormat') or formats[name].get('valueLabels') is not None}
         def on_publish(session, item, updated, files):
             updated.schema_json = [{**field, 'display_name': request.display_names.get(field['name'], field['display_name']).strip()} for field in updated.schema_json]
@@ -740,7 +827,7 @@ def update_fields(dataset_id: str, request: FieldsUpdate) -> dict:
                     'confirm_conversion': previous.get('confirm_conversion', False) or request.confirm_conversion,
                 }
                 source.config = {**source.config, 'annotation_fields': annotation_fields, 'annotation_merge': request.annotation_merge, 'field_settings': settings}
-        return publish(request.name.strip() if request.name is not None else dataset.name, preview, metadata.get(b'import_method', b'paste').decode(), metadata.get(b'filename', b'').decode() or None, displays, dataset_id, request.version, on_publish=on_publish, annotation_fields=annotation_fields, annotation_merge=request.annotation_merge)
+        return publish(request.name.strip() if request.name is not None else dataset.name, preview, metadata.get(b'import_method', b'paste').decode(), metadata.get(b'filename', b'').decode() or None, displays, dataset_id, request.version, on_publish=on_publish, annotation_fields=annotation_fields, annotation_merge=request.annotation_merge, arrow_table=None if annotation_fields else table)
     schema_json = [{**field, 'type': types[field['name']], 'display': formats[field['name']], 'display_name': request.display_names.get(field['name'], field.get('display_name', field['name'])).strip()} for field in snapshot.schema_json]
     schema_json = [{**field, 'annotation_role': next((role for role, name in annotation_fields.items() if name == field['name']), None)} for field in schema_json]
     if request.field_order:
@@ -810,6 +897,99 @@ def json_number(value):
     return float(value) if isinstance(value, Decimal) else value
 
 
+def query_batches(cursor):
+    while batch := cursor.fetchmany(2048):
+        yield from batch
+
+
+class DerivedInput(BaseModel):
+    id: str
+    field: str
+    aggregation: Literal['sum', 'avg', 'min', 'max'] = 'sum'
+    dimensions: list[str] = Field(min_length=1, max_length=16)
+
+
+class DerivedMetric(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    metric: str = Field(min_length=1, max_length=255)
+    a: DerivedInput
+    b: DerivedInput
+    formula: str = Field(min_length=1, max_length=512)
+    dataset_id: str | None = None
+    version: int | None = None
+
+
+@router.post('/imports/derived')
+def derive_metric(request: DerivedMetric, preview: bool = False):
+    from ..imports.delimited import Field as Column, TabularPreview
+    if request.dataset_id is not None:
+        if not request.dataset_id:
+            raise HTTPException(422, '衍生指标配置无效')
+        _, target = get_pair(request.dataset_id)
+        if not target.schema_json[-1].get('derived'):
+            raise HTTPException(409, '只能更新衍生指标数据集')
+    names = [*request.a.dimensions, request.metric.strip()]
+    if not request.name.strip() or not names[-1] or '\x00' in names[-1] or len({n.casefold() for n in names}) != len(names):
+        raise HTTPException(422, '请填写名称，指标与维度名称不能重复')
+    try:
+        formula = compile_expression(request.formula, {'A', 'B'}, resolve=lambda key: key.lower() + '.v')
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(422, '公式仅支持 [A]、[B]、数字、括号和四则运算') from exc
+    keys = [f'k{i}' for i in range(len(request.a.dimensions))]
+    paths, queries, versions, snapshots = [], [], {}, {}
+    kinds = None
+    for source in (request.a, request.b):
+        dataset, snapshot = get_pair(source.id)
+        if snapshot.schema_json[-1].get('derived'):
+            raise HTTPException(422, '请选择原始数据集')
+        types = {f['name']: f['type'] for f in snapshot.schema_json}
+        if types.get(source.field) not in ('number', 'integer'):
+            raise HTTPException(422, '请选择数值字段')
+        dims = source.dimensions
+        current = [types.get(d) for d in dims]
+        if len(set(dims)) != len(keys) or len(dims) != len(keys) or any(k not in ('string', 'date') for k in current) or (kinds and kinds != current):
+            raise HTTPException(422, '维度必须一一对应且类型相同')
+        kinds = current
+        versions[source.id] = dataset.version
+        snapshots[source.id] = snapshot.id
+        paths.append(snapshot_path(snapshot))
+        columns = ', '.join(f'{_quote(d)} AS {key}' for d, key in zip(dims, keys))
+        relation = interpreted_source(snapshot, {n: types[n] for n in [*dims, source.field]})
+        queries.append(f'SELECT {columns}, {source.aggregation}({_quote(source.field)}) AS v FROM {relation} GROUP BY ALL')
+    join = ' AND '.join(f'a.{k} IS NOT DISTINCT FROM b.{k}' for k in keys)
+    output = ', '.join(f'COALESCE(a.{k}, b.{k}) AS {k}' for k in keys)
+    sql = f"""WITH a AS ({queries[0]}), b AS ({queries[1]})
+        SELECT {output}, CAST({formula} AS DOUBLE) AS result FROM a FULL JOIN b ON {join}
+        ORDER BY {', '.join(keys)}"""
+    with query_slots, duckdb.connect() as db:
+        db.execute("SET memory_limit='512MB'")
+        try:
+            table = db.sql(sql + (' LIMIT 10' if preview else ''), params=paths).to_arrow_table().rename_columns(names)
+        except duckdb.Error as exc:
+            raise HTTPException(422, '衍生指标计算失败，请检查字段和公式') from exc
+    if pc.any(pc.invert(pc.is_finite(table.column(len(keys))))).as_py():
+        raise HTTPException(422, '衍生指标计算失败，请检查字段和公式')
+    # Only the first row is needed to infer display formats when saving.
+    rows = [list(row.values()) for row in table.slice(0, 10 if preview else 1).to_pylist()]
+    if preview:
+        return {'headers': names, 'rows': rows}
+    if not table.num_rows:
+        raise HTTPException(422, '暂无数据')
+    fields = [Column(n, k) for n, k in zip(names, [*kinds, 'number'])]
+
+    def save_definition(session, dataset, snapshot, files):
+        for key, version in versions.items():
+            if not session.scalar(select(Dataset.id).where(Dataset.id == key, Dataset.version == version, Dataset.current_snapshot_id == snapshots[key])):
+                raise HTTPException(409, '来源数据已更新，请重新计算')
+        definition = request.model_dump(exclude={'name', 'dataset_id', 'version'})
+        definition.update(metric=names[-1], versions=versions, snapshots=snapshots)
+        snapshot.schema_json = [*snapshot.schema_json[:-1], {**snapshot.schema_json[-1], 'derived': definition}]
+        session.flush()
+
+    return publish(request.name.strip(), TabularPreview(names, rows, fields), 'derived',
+                   dataset_id=request.dataset_id, version=request.version, on_publish=save_definition, arrow_table=table)
+
+
 @router.get("/datasets/{dataset_id}/export-rows")
 def export_rows(dataset_id: str, snapshot_id: str | None = None) -> dict:
     """All rows of a snapshot, typed like chart queries, for the offline interactive page export."""
@@ -818,7 +998,7 @@ def export_rows(dataset_id: str, snapshot_id: str | None = None) -> dict:
     with query_slots, duckdb.connect() as connection:
         connection.execute("SET memory_limit='512MB'")
         cursor = connection.execute('SELECT * FROM ' + interpreted_source(snapshot, types), [snapshot_path(snapshot)])
-        rows = [list(map(json_number, row)) for row in cursor.fetchall()]
+        rows = [list(map(json_number, row)) for row in query_batches(cursor)]
     return {'snapshot_id': snapshot.id, 'data_as_of': snapshot.created_at.replace(tzinfo=timezone.utc).isoformat(), 'columns': list(types), 'rows': rows}
 
 
@@ -926,6 +1106,7 @@ def view_query(dataset_id: str, request: ViewQuery) -> dict:
                 value = compile_expression(request.metric_expression, allowed) if sort_measure == request.measure and request.metric_expression else quote(sort_measure)
                 aggregate = f'COUNT(DISTINCT {value})' if method == 'count_distinct' else f'{method.upper()}({value})'
                 order = f' ORDER BY SUM({aggregate}) OVER (PARTITION BY {",".join(map(quote, axis_dimensions))}) {request.sort.upper()}'
+    order_field = None
     if group and not order:
         order_field = '__dw_row_order'
         while order_field in allowed:
@@ -937,10 +1118,12 @@ def view_query(dataset_id: str, request: ViewQuery) -> dict:
         legend_order_field = '__dw_legend_order'
         while legend_order_field in allowed:
             legend_order_field += '_'
-        row_order_field = legend_order_field + '_row'
-        while row_order_field in allowed:
-            row_order_field += '_'
-        source = f'(SELECT *, row_number() OVER () AS {quote(row_order_field)} FROM {source})'
+        row_order_field = order_field
+        if not row_order_field:
+            row_order_field = legend_order_field + '_row'
+            while row_order_field in allowed:
+                row_order_field += '_'
+            source = f'(SELECT *, row_number() OVER () AS {quote(row_order_field)} FROM {source})'
         projection += f', MIN(MIN({quote(row_order_field)})) OVER (PARTITION BY {quote(request.second_dimension)}) AS {quote(legend_order_field)}'
     result_limit = ' LIMIT ? OFFSET ?' if request.limit is not None else ' OFFSET ?'
     qualify = ''
@@ -979,16 +1162,17 @@ def view_query(dataset_id: str, request: ViewQuery) -> dict:
         try:
             cursor = connection.execute(sql, [snapshot_path(snapshot), *parameters, *([request.limit] if request.limit is not None else []), request.offset])
             columns = [item[0] for item in cursor.description]
-            rows = [dict(zip(columns, map(json_number, values))) for values in cursor.fetchall()]
+            rows = [dict(zip(columns, map(json_number, values))) for values in query_batches(cursor)]
         finally:
             timer.cancel()
             timer.join()
     legend_order = []
     if legend_order_field:
-        legend_order = list(dict.fromkeys(row[request.second_dimension] for row in sorted(rows, key=lambda row: row[legend_order_field])))
+        ranks = {}
         for row in rows:
-            del row[legend_order_field]
+            ranks[row[request.second_dimension]] = row.pop(legend_order_field)
+        legend_order = sorted(ranks, key=ranks.get)
     if request.chart_type == 'annotation':
         fields = {field['annotation_role']: field['name'] for field in snapshot.schema_json if field.get('annotation_role')}
-        rows = annotation_rows(request.fields, [[row[name] for name in request.fields] for row in rows], fields)
+        rows = annotation_rows(request.fields, ([row[name] for name in request.fields] for row in rows), fields)
     return {"snapshot_id": snapshot.id, "data_as_of": snapshot.created_at.replace(tzinfo=timezone.utc).isoformat(), "is_sampled": False, "scope": {"limit": request.limit}, "columns": request.fields, "rows": rows, "legend_order": legend_order}

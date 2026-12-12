@@ -9,7 +9,8 @@ import zipfile
 root = Path(__file__).resolve().parents[1]
 output = root / 'artifacts'
 output.mkdir(exist_ok=True)
-stage = output / 'MyBI-v1.8-Windows-x64'
+version = tomllib.loads((root / 'backend/pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+stage = output / f'MyBI-v{version}-Windows-x64'
 if stage.exists():
     if stage.resolve().parent != output.resolve():
         raise ValueError('Release directory is outside artifacts')

@@ -1,9 +1,10 @@
 import {
-  AppWindow, BetweenHorizontalEnd,ChartArea, ChartBellCurve, ChartCandlestick, ChartColumn, ChartColumnBig,
+  AppWindow, ChartNoAxesGantt, BetweenHorizontalEnd,ChartArea, ChartBellCurve, ChartCandlestick, ChartColumn, ChartColumnBig,
   ChartColumnDecreasing, ChartLine, ChartNoAxesCombined, ChartPie, ChartRadar, ChartScatter, Check, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX,
   Clock, Columns2PlusLeft, Copy, Database, Disc3, Download, EllipsisVertical, Eye, EyeOff, FileChartColumn, FileCode, FilePlus, Folder, Funnel, Gauge, Grid3x3, Hash,
   CirclePause, Image, LayoutDashboard, Link, ListOrdered, LoaderCircle, LockKeyhole,
   Map, Network, Pencil, Play, Plus, Redo2, Rows2PlusBottom, Rows2PlusTop, Rows3, Settings, Share2, Square, Table, Trash, Type, Undo2, Upload, User, Users, Waypoints, X,
+  Archive, BadgeCheck, Calculator, FlaskConical, History, Lightbulb, Scale, Search, ShieldAlert, ShieldCheck,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -13,6 +14,8 @@ const icons: Record<string, LucideIcon> = {
   publish: Upload, unpublish: EyeOff, view: Eye, edit: Pencil, delete: Trash, upload: Upload, download: Download, share: Share2, link: Link,
   datasets: Database, report: FileChartColumn, schedule: Clock, run: Play, stop: Square, portal: AppWindow, folder: Folder, new: FilePlus, settings: Settings,
   sql: FileCode, user: User, roles: Users, permissions: LockKeyhole, undo: Undo2, redo: Redo2, title: Type,
+  // Experiments (实验): module, discovery search, health ok / alert, decision, sample size, metric certify / deprecate.
+  experiment: FlaskConical, forest: ChartNoAxesGantt, search: Search, 'health-ok': ShieldCheck, 'health-alert': ShieldAlert, decision: Scale, calculator: Calculator, certify: BadgeCheck, archive: Archive, history: History, insight: Lightbulb,
   // Flow (定时任务) node actions: add an upstream (left) column task, add a sibling, link upstream (many into one) / downstream (one into many), run order.
   'add-upstream': Columns2PlusLeft, 'add-sibling': BetweenHorizontalEnd, 'link-upstream': Rows2PlusTop, 'link-downstream': Rows2PlusBottom, parallel: Rows3, serial: ListOrdered,
   // Run status (RunStatus): running, waiting, failed, succeeded, never run.

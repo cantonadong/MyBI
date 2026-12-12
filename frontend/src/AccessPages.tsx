@@ -199,17 +199,18 @@ export function RolesPage({ onMessage }: { onMessage: (text: string) => void }) 
 }
 
 // openReportId: opened from the Reports list "权限" button — edit that report's permissions directly.
-export function PermissionsPage({ onMessage, openReportId, onOpened }: { onMessage: (text: string) => void; openReportId?: string; onOpened?: () => void }) {
+export function PermissionsPage({ onMessage, openReportId, onOpened, experiments = false }: { experiments?: boolean; onMessage: (text: string) => void; openReportId?: string; onOpened?: () => void }) {
   useLanguage();
   const [error, setError] = useState('');
-  const [items, setItems] = useList<PermissionItem>('/report-permissions', setError);
+  const endpoint = experiments ? '/experiment-permissions' : '/report-permissions';
+  const [items, setItems] = useList<PermissionItem>(endpoint, setError);
   const [roles] = useList<RoleItem>('/roles', setError);
   const [form, setForm] = useState<{ item: PermissionItem; role_ids: string[]; users: User[] } | null>(null), [busy, setBusy] = useState(false), [requestedPage, setPage] = useState(0);
   const page = pageOf(requestedPage, items.length);
   const save = async () => {
     setBusy(true); setError('');
     try {
-      const saved: PermissionItem = await api(`/report-permissions/${form!.item.report_id}`, { ...json({ role_ids: form!.role_ids, user_ids: form!.users.map(user => user.id) }), method: 'PUT' });
+      const saved: PermissionItem = await api(`${endpoint}/${form!.item.report_id}`, { ...json({ role_ids: form!.role_ids, user_ids: form!.users.map(user => user.id) }), method: 'PUT' });
       setItems(previous => previous.map(item => item.report_id === saved.report_id ? saved : item)); setForm(null); onMessage(t('已保存'));
     } catch (error) { setError((error as Error).message); } finally { setBusy(false); }
   };
@@ -221,21 +222,21 @@ export function PermissionsPage({ onMessage, openReportId, onOpened }: { onMessa
   const everyone = <span className="access-everyone">{t('所有登录用户')}</span>;
   return <section className="access-section">
     <header className="reports-heading"><h2>{t('权限管理')}</h2></header>
-    <p className="source-hint">{t('未配置角色和用户的报表，所有登录用户可见。登录与权限校验将在接入公司账号体系后生效。')}</p>
+    <p className="source-hint">{t(experiments ? '指定角色或用户后，匿名发布页将隐藏实验结果。管理端账号权限在接入公司账号系统后生效。' : '未配置角色和用户的报表，所有登录用户可见。登录与权限校验将在接入公司账号体系后生效。')}</p>
     {form ? <div className="settings-card access-form"><fieldset disabled={busy}>
       <h3>{form.item.report_name}</h3>
       <div className="access-field"><span>{t('角色')}</span><div className="access-checklist">{roles.length ? roles.map(role => <label key={role.id}><input type="checkbox" checked={form.role_ids.includes(role.id)} onChange={event => setForm({ ...form, role_ids: event.target.checked ? [...form.role_ids, role.id] : form.role_ids.filter(value => value !== role.id) })} /><span>{role.name}</span><small>{t('{0} 位成员', role.member_count)}</small></label>) : <small>{t('暂无角色，请先在角色管理中创建')}</small>}</div></div>
       <div className="access-field"><span>{t('用户')}</span><UserPicker label={t('用户')} value={form.users} onChange={users => setForm({ ...form, users })} /></div>
       <div className="source-actions"><button type="button" onClick={() => { setForm(null); setError(''); }}>{t('取消')}</button><button type="button" className="primary" onClick={() => void save()}>{busy ? t('处理中…') : t('保存')}</button></div>
     </fieldset></div> : <>
-      <table className="reports-table access-table permissions-table"><thead><tr><th>{t('报表')}</th><th>ID</th><th>{t('角色')}</th><th>{t('用户')}</th><th><span className="report-actions-heading">{t('操作')}</span></th></tr></thead><tbody>
+      <table className="reports-table access-table permissions-table"><thead><tr><th>{t(experiments ? '实验' : '报表')}</th><th>ID</th><th>{t('角色')}</th><th>{t('用户')}</th><th><span className="report-actions-heading">{t('操作')}</span></th></tr></thead><tbody>
         {items.length ? items.slice(page * 10, (page + 1) * 10).map(item => <tr key={item.report_id}>
           <td><button className="report-name" disabled={busy} onClick={() => edit(item)}>{item.report_name}</button>{!item.published && <small className="access-muted"> · {t('未发布')}</small>}</td>
           <td className="report-id">{item.local_id}</td>
           <td title={item.roles.map(role => role.name).join(', ')}>{item.roles.length ? item.roles.map(role => role.name).join(', ') : item.users.length ? '—' : everyone}</td>
           <td title={item.users.map(user => user.email || user.username).join(', ')}>{item.users.length ? item.users.map(user => user.username).join(', ') : item.roles.length ? '—' : everyone}</td>
           <td><div className="report-actions"><button disabled={busy} onClick={() => edit(item)} title={t('编辑')} aria-label={t('编辑')}><Icon name="edit" /></button></div></td>
-        </tr>) : <tr><td colSpan={5} className="reports-empty">{t('暂无已保存的报表')}</td></tr>}
+        </tr>) : <tr><td colSpan={5} className="reports-empty">{t(experiments ? '暂无实验' : '暂无已保存的报表')}</td></tr>}
       </tbody></table>
       <Pagination page={page} total={items.length} onChange={setPage} disabled={busy} />
     </>}

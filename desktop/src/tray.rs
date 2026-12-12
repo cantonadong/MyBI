@@ -29,12 +29,10 @@ struct Tray {
 }
 
 impl Tray {
-    fn label(&self, text: &str) -> Vec<u16> {
-        wide(translate(&self.dictionary, &locale(&self.root), text))
-    }
-
     unsafe fn refresh(&mut self) {
+        let mut changed = self.icon.szTip[0] == 0;
         while let Ok(message) = self.messages.try_recv() {
+            changed = true;
             if let Some(error) = &message.error {
                 if self
                     .state
@@ -53,6 +51,9 @@ impl Tray {
             }
             self.state = message;
         }
+        if !changed {
+            return;
+        }
         let language = locale(&self.root);
         let t = |text| translate(&self.dictionary, &language, text);
         let detail = self
@@ -61,16 +62,18 @@ impl Tray {
             .as_ref()
             .map(|error| t(error.key))
             .unwrap_or(t(self.state.phase));
-        self.icon.szTip.fill(0);
-        for (slot, unit) in self
-            .icon
-            .szTip
+        let mut tip = [0u16; 128];
+        for (slot, unit) in tip
             .iter_mut()
             .take(127)
             .zip(format!("MyBI — {detail}").encode_utf16())
         {
             *slot = unit;
         }
+        if self.icon.szTip == tip {
+            return;
+        }
+        self.icon.szTip = tip;
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &self.icon);
         }
@@ -89,6 +92,7 @@ impl Tray {
                 MF_ENABLED
             };
             let language = locale(&tray.root);
+            let label = |text: &str| wide(translate(&tray.dictionary, &language, text));
             let status = wide(&translate(
                 &tray.dictionary,
                 &language,
@@ -109,22 +113,22 @@ impl Tray {
                 menu,
                 MF_STRING | available,
                 3,
-                tray.label("打开 MyBI").as_ptr(),
+                label("打开 MyBI").as_ptr(),
             );
             AppendMenuW(
                 menu,
                 MF_STRING | disabled,
                 1,
-                tray.label("重启服务").as_ptr(),
+                label("重启服务").as_ptr(),
             );
             AppendMenuW(
                 menu,
                 MF_STRING | available,
                 2,
-                tray.label("停止服务").as_ptr(),
+                label("停止服务").as_ptr(),
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING | disabled, 4, tray.label("退出").as_ptr());
+            AppendMenuW(menu, MF_STRING | disabled, 4, label("退出").as_ptr());
             let mut point = POINT::default();
             GetCursorPos(&mut point);
             SetForegroundWindow(window);

@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from .api.dashboards import get_published
+from .experiments.api import AnnotationRequest, annotation_payload
 from .api.datasets import ViewQuery, view_query
 from .settings import PROJECT_ROOT
 
@@ -100,6 +101,25 @@ def query(report_id: str, dataset_id: str, body: ViewQuery):
     return view_query(dataset_id, body.model_copy(update={'snapshot_id': source['snapshot_id']}))
 
 
+@public_app.get('/api/public/{report_id}/experiments/{experiment_id}/tile')
+def experiment_tile(report_id: str, experiment_id: str):
+    # Only experiments that a component of this published report shows.
+    from .experiments.api import tile_payload
+    document = public_report(report_id)['document']
+    in_chart = any(chart.get('config', {}).get('type') == 'experiment' and not chart.get('config', {}).get('freezeExperiment') and chart.get('config', {}).get('experimentId') == experiment_id for chart in document.get('charts', []))
+    if not in_chart:
+        raise HTTPException(404, 'Experiment not found')
+    return tile_payload(experiment_id, public=True)
+
+
+@public_app.post('/api/public/{report_id}/experiments/annotations')
+def experiment_annotations(report_id: str, body: AnnotationRequest):
+    document = public_report(report_id)['document']
+    allowed = {key for tab in document.get('tabs', []) for key in tab.get('experimentAnnotations') or []
+               if isinstance(key, str)}
+    return annotation_payload(allowed.intersection(body.ids), public=True)
+
+
 class PublicComment(BaseModel):
     content: str = Field(min_length=1, max_length=5000)
     author: str = Field(default='', max_length=60)
@@ -154,6 +174,10 @@ def page(report_id: str):
 for directory in ('assets', 'import-icons'):
     if (web_dist / directory).is_dir():
         public_app.mount('/' + directory, StaticFiles(directory=web_dist / directory), name=directory)
+
+
+from .experiments.assignment import readonly
+public_app.include_router(readonly)
 
 
 @public_app.get('/{filename}')

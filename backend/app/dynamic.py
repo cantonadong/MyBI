@@ -316,12 +316,13 @@ def read_source_preview(preview_id: str, config: dict):
         metadata = json.loads(path.with_suffix('.json').read_text(encoding='utf-8'))
         if metadata['fingerprint'] != preview_fingerprint(config):
             raise HTTPException(409, '查询结果已失效，请返回数据源重新验证查询')
-        table = pq.read_table(path.with_suffix('.parquet'))
+        fields = [Column(field['name'], field['type']) for field in metadata['fields']]
+        headers = [field.name for field in fields]
+        with pq.ParquetFile(path.with_suffix('.parquet')) as parquet:
+            rows = [list(row) for batch in parquet.iter_batches(batch_size=8192)
+                    for row in zip(*(batch.column(name).to_pylist() for name in headers))]
     except FileNotFoundError:
         raise HTTPException(409, '查询结果已失效，请返回数据源重新验证查询') from None
-    fields = [Column(field['name'], field['type']) for field in metadata['fields']]
-    headers = [field.name for field in fields]
-    rows = [list(row) for row in zip(*(table.column(name).to_pylist() for name in headers))]
     return TabularPreview(headers, rows, fields), metadata['duration_seconds']
 
 
@@ -343,7 +344,8 @@ def cache_day(schedule: dict):
 def save_cache(snapshot, config: dict, schedule: dict, duration: float, day: str):
     dataset_id = snapshot.dataset_id
     root = dataset_dir(dataset_id) / 'cache'
-    atomic_copy(Path(snapshot.storage_uri), root / f'{day}.parquet')
+    # Both are immutable: cache refreshes replace the directory entry, never the file contents.
+    atomic_copy(Path(snapshot.storage_uri), root / f'{day}.parquet', immutable=True)
     atomic_json(root / f'{day}.json', {'date': day, 'snapshot_id': snapshot.id,
                                      'fingerprint': fingerprint(config), 'row_count': snapshot.row_count,
                                      'duration_seconds': duration, 'created_at': utc_now().isoformat()})
@@ -428,8 +430,8 @@ def refresh_locked(dataset_id: str, force=False, due_only=False, scheduled_after
                 raise HTTPException(409, '数据集正在刷新或任务已被其他服务处理，请稍后再试')
             files.enter_context(rollback_files([root / f'{day}.parquet', root / f'{day}.json']))
             save_cache(snapshot, execution_config, schedule, duration, day)
-        publish(dataset.name, preview, 'dynamic', dataset_id=dataset_id, version=dataset.version, on_publish=on_publish, annotation_fields=config.get('annotation_fields'), annotation_merge=config.get('annotation_merge', False))
-        return {**dataset_payload(*get_pair(dataset_id)), 'cache_hit': False, 'duration_seconds': duration}
+        result = publish(dataset.name, preview, 'dynamic', dataset_id=dataset_id, version=dataset.version, on_publish=on_publish, annotation_fields=config.get('annotation_fields'), annotation_merge=config.get('annotation_merge', False))
+        return {**result, 'cache_hit': False, 'duration_seconds': duration}
     except Exception as error:
         detail = error.detail if isinstance(error, HTTPException) else '数据集刷新失败，请检查服务日志和存储权限'
         if isinstance(detail, dict):

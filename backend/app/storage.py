@@ -38,8 +38,11 @@ def resource_identity(kind, resource_id, session, fingerprint=None):
 
 def resource_metadata(kind, resource_id, session=None):
     with (nullcontext(session) if session is not None else SessionLocal.begin()) as current:
-        item = resource_identity(kind, resource_id, current)
-        return {'local_id': item.number or item.local_id, 'fingerprint': item.fingerprint, 'owner': item.owner, 'updated_at': item.updated_at.replace(tzinfo=timezone.utc).isoformat() if item.updated_at else None}
+        return identity_metadata(resource_identity(kind, resource_id, current))
+
+
+def identity_metadata(item):
+    return {'local_id': item.number or item.local_id, 'fingerprint': item.fingerprint, 'owner': item.owner, 'updated_at': item.updated_at.replace(tzinfo=timezone.utc).isoformat() if item.updated_at else None}
 
 
 def dataset_manifest_path(dataset_id, session=None):
@@ -63,11 +66,19 @@ def atomic_json(path: Path, payload: dict):
         candidate.unlink(missing_ok=True)
 
 
-def atomic_copy(source: Path, destination: Path):
+def atomic_copy(source: Path, destination: Path, *, immutable=False):
     destination.parent.mkdir(parents=True, exist_ok=True)
     candidate = destination.with_name(f'.{destination.name}.{uuid4()}.tmp')
     try:
-        shutil.copyfile(source, candidate)
+        if immutable:
+            if destination.exists() and source.samefile(destination):
+                return
+            try:
+                os.link(source, candidate)
+            except OSError:
+                shutil.copyfile(source, candidate)
+        else:
+            shutil.copyfile(source, candidate)
         candidate.replace(destination)
     finally:
         candidate.unlink(missing_ok=True)
@@ -117,6 +128,9 @@ def write_dataset(dataset_id: str, session=None, touch=True):
         if not item:
             return
         snapshots = list(session.scalars(select(DatasetSnapshot).where(DatasetSnapshot.dataset_id == dataset_id)))
+        upstream = {spec[side]['id'] for snapshot in snapshots if snapshot.id == item.current_snapshot_id
+                    for spec in [snapshot.schema_json[-1].get('derived')] if spec for side in ('a', 'b')}
+        fingerprints = {key: resource_identity('dataset', key, session).fingerprint for key in upstream}
         source = session.get(DynamicSource, dataset_id)
         config = {key: value for key, value in source.config.items() if key != 'password'} if source else None
         identity = resource_identity('dataset', item.id, session)
@@ -129,6 +143,7 @@ def write_dataset(dataset_id: str, session=None, touch=True):
         atomic_json(dataset_manifest_path(dataset_id, session), {
             'id': item.id, 'fingerprint': identity.fingerprint, 'owner': metadata['owner'], 'updated_at': metadata['updated_at'], 'name': item.name, 'version': item.version,
             'current_snapshot_id': item.current_snapshot_id, 'source': config,
+            'dataset_fingerprints': fingerprints,
             'schedule': source.schedule if source else None,
             'snapshots': [{'id': snapshot.id, 'schema': snapshot.schema_json,
                            'row_count': snapshot.row_count, 'created_at': snapshot.created_at,
@@ -195,5 +210,7 @@ def migrate_manifest(kind, resource_id):
         root = settings.dataset_root if kind == 'dataset' else settings.report_root
         identity = resource_identity(kind, resource_id, session)
         key = kind + '/' + legacy.relative_to(root).as_posix()
-        if identity.file_state.get(key) == hashlib.sha256(legacy.read_bytes()).hexdigest():
+        with legacy.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if identity.file_state.get(key) == digest:
             legacy.rename(target)

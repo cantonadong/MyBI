@@ -11,7 +11,7 @@ type Value = string | number | boolean | null;
 type Field = { name: string; type: string; display_name?: string };
 export type ValueFilter = NonNullable<ChartConfig['valueFilters']>[number];
 
-const NO_DATA_TYPES = ['title', 'filter'];
+const NO_DATA_TYPES = ['title', 'experiment', 'filter'];
 const isDimension = (schema: Field[], name: string) => schema.some(field => field.name === name && ['string', 'date'].includes(field.type));
 const same = (a: Value, b: Value) => JSON.stringify(a) === JSON.stringify(b);
 

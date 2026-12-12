@@ -93,7 +93,8 @@ export function ReportFlow({ reportId, schedule, datasets, initialFolder, onChan
   const running = flow.running || flow.tasks.some(task => task.running) || Object.values(flow.datasets).some(state => state.running);
   // While anything runs, tick the elapsed time and poll; when the run ends, the editor reloads the refreshed datasets.
   useEffect(() => {
-    if (running) { wasRunning.current = true; setShowProgress(true); setRunNodes(flow.run_nodes || []); const tick = window.setInterval(() => setNow(Date.now()), 1000), poll = window.setInterval(() => void load(), 1500); return () => { window.clearInterval(tick); window.clearInterval(poll); }; }
+    let polling = false;
+    if (running) { wasRunning.current = true; setShowProgress(true); setRunNodes(flow.run_nodes || []); const tick = window.setInterval(() => { if (!document.hidden) setNow(Date.now()); }, 1000), poll = window.setInterval(() => { if (!document.hidden && !polling) { polling = true; void load().finally(() => { polling = false; }); } }, 1500); return () => { window.clearInterval(tick); window.clearInterval(poll); }; }
     if (wasRunning.current) { wasRunning.current = false; onRefreshed(datasets.map(source => source.id)); }
   }, [running]);
   // A rerun started during a run adds its nodes to the run's.

@@ -15,11 +15,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select, update
 
 from ..db import SessionLocal
+from ..experiments.models import Experiment, ExperimentEvent
 from ..dynamic import SourceConfig, dynamic_slot, execute, next_run, stored_config, utc_iso, utc_now
 from ..query_core import query_cancel, query_result
-from ..models import Dashboard, DynamicSource, ScheduledQuery, remember_deleted
+from ..models import Dashboard, DynamicSource, ResourceIdentity, ScheduledQuery, remember_deleted
 from ..settings import settings
-from ..storage import report_path, resource_identity, rollback_files, write_report
+from ..storage import current_owner, report_path, resource_identity, rollback_files, write_report
 
 router = APIRouter(prefix='/api/scheduled-queries')
 
@@ -36,9 +37,13 @@ class ScheduledQueryRequest(SourceConfig):
 def link_graph(session):
     # A report's own upstream tasks (report_id set) are not nodes: they run inside that report's refresh.
     tasks = {item.id: item for item in session.scalars(select(ScheduledQuery).where(ScheduledQuery.report_id.is_(None)))}
-    reports = {item.id: item for item in session.scalars(select(Dashboard)) if isinstance(item.document.get('refreshSchedule'), dict)}
+    reports = {item.id: item for item in session.scalars(
+        select(Dashboard).where(Dashboard.document['refreshSchedule'].as_string().is_not(None)))
+        if isinstance(item.document.get('refreshSchedule'), dict)}
     graph = {key: list(item.depends_on or []) for key, item in tasks.items()}
     graph.update({key: list(item.document['refreshSchedule'].get('depends_on') or []) for key, item in reports.items()})
+    graph.update({key: list(values or []) for key, values in session.execute(
+        select(Experiment.id, Experiment.document['depends_on']).where(Experiment.status.in_(['draft', 'running'])))})
     return tasks, reports, graph
 
 
@@ -53,6 +58,7 @@ def downstream_map(graph):
 def apply_links(session, files, node_id, upstream, downstream=None):
     """Set a node's upstream (and optionally downstream) links, rejecting unknown nodes and cycles; returns its upstream."""
     tasks, reports, graph = link_graph(session)
+    original = graph.copy()
     graph.setdefault(node_id, [])
     upstream = list(dict.fromkeys(upstream))
     if any(value not in graph or value == node_id for value in upstream):
@@ -65,22 +71,18 @@ def apply_links(session, files, node_id, upstream, downstream=None):
         for key, values in graph.items():
             if key != node_id and (key in downstream) != (node_id in values):
                 graph[key] = values + [node_id] if key in downstream else [value for value in values if value != node_id]
-    state = {}
-    def visit(key):  # a chain leading back to a node would never run
-        if state.get(key) == 1:
-            raise HTTPException(422, '上下游不能形成循环')
-        if state.get(key) == 2:
-            return
-        state[key] = 1
-        for value in graph.get(key, []):
-            if value in graph:
-                visit(value)
-        state[key] = 2
-    for key in graph:
-        visit(key)
+    ensure_acyclic(graph)
     changed = []
     for key, values in graph.items():
-        if key in tasks and (tasks[key].depends_on or []) != values:
+        if key not in tasks and key not in reports and key != node_id and original.get(key) != values:
+            experiment = session.get(Experiment, key)
+            if (experiment.document.get('depends_on') or []) != values:
+                if len(values) > 10 or experiment.computing:
+                    raise HTTPException(409, '实验正在计算或前置任务超过 10 个')
+                experiment.document = {**experiment.document, 'depends_on': values}
+                experiment.version += 1
+                session.add(ExperimentEvent(experiment_id=key, kind='update', actor=current_owner(session), detail={'fields': ['depends_on']}))
+        elif key in tasks and (tasks[key].depends_on or []) != values:
             tasks[key].depends_on = values
         elif key in reports and (reports[key].document['refreshSchedule'].get('depends_on') or []) != values:
             report = reports[key]
@@ -94,12 +96,39 @@ def apply_links(session, files, node_id, upstream, downstream=None):
     return upstream
 
 
-def payload(item: ScheduledQuery, session, graph=None):
+def ensure_acyclic(graph):
+    state = {}
+    def visit(key):  # a chain leading back to a node would never run
+        if state.get(key) == 1:
+            raise HTTPException(422, '上下游不能形成循环')
+        if state.get(key) == 2:
+            return
+        state[key] = 1
+        for value in graph.get(key, []):
+            if value in graph:
+                visit(value)
+        state[key] = 2
+    for key in graph:
+        visit(key)
+
+
+@router.get('/experiments')
+def experiment_nodes():
+    with SessionLocal() as session:
+        query = (select(Experiment.id, ResourceIdentity.number, Experiment.name, Experiment.document['depends_on'])
+                 .outerjoin(ResourceIdentity, (ResourceIdentity.kind == 'experiment') & (ResourceIdentity.resource_id == Experiment.id))
+                 .where(Experiment.status.in_(['draft', 'running'])).order_by(Experiment.name))
+        return [{'id': key, 'local_id': number, 'name': name, 'depends_on': dependencies or [], 'kind': 'experiment'}
+                for key, number, name, dependencies in session.execute(query)]
+
+
+def payload(item: ScheduledQuery, session, graph=None, downstream=None):
     # local_id: the short auto-increment ID shown to users (shared sequence with datasets and reports).
     graph = graph if graph is not None else link_graph(session)[2]
+    downstream = downstream if downstream is not None else downstream_map(graph)
     return {'id': item.id, 'local_id': resource_identity('scheduled', item.id, session).number, 'name': item.name, 'schedule': item.schedule,
             **{key: item.config.get(key) for key in ('connection_id', 'database', 'mode', 'sql', 'schema_name', 'object_name')},
-            'depends_on': [value for value in item.depends_on or [] if value in graph], 'downstream': downstream_map(graph).get(item.id, []),
+            'depends_on': [value for value in item.depends_on or [] if value in graph], 'downstream': downstream.get(item.id, []),
             'duration_seconds': item.duration_seconds, 'row_count': item.row_count, 'last_error': item.last_error,
             'last_run_at': utc_iso(item.last_run_at), 'next_run_at': utc_iso(item.next_run_at),
             'running': item.lease_token is not None, 'started_at': utc_iso(item.run_started_at) if item.lease_token else None}
@@ -117,8 +146,9 @@ def validated(body: ScheduledQueryRequest):
 @router.get('')
 def list_queries():
     with SessionLocal.begin() as session:
-        graph = link_graph(session)[2]
-        return [payload(item, session, graph) for item in session.scalars(select(ScheduledQuery).where(ScheduledQuery.report_id.is_(None)).order_by(ScheduledQuery.name))]
+        tasks, _, graph = link_graph(session)
+        downstream = downstream_map(graph)
+        return [payload(item, session, graph, downstream) for item in sorted(tasks.values(), key=lambda item: item.name)]
 
 
 @router.post('', status_code=201)
@@ -382,17 +412,26 @@ def report_state(document, session):
     # A report refresh is busy while any of its datasets refreshes, failed if any failed, and last finished when its
     # oldest dataset refresh ran (a never-refreshed dataset means it has not run yet).
     ids = report_dataset_ids(document)
-    sources = list(session.scalars(select(DynamicSource).where(DynamicSource.dataset_id.in_(ids)))) if ids else []
+    sources = session.execute(select(DynamicSource.lease_token, DynamicSource.last_error, DynamicSource.last_run_at)
+                              .where(DynamicSource.dataset_id.in_(ids))).all() if ids else []
     runs = [source.last_run_at for source in sources]
     return (any(source.lease_token for source in sources), any(source.last_error for source in sources),
             None if not runs or None in runs else min(runs))
 
 
-def node_states(session):
-    """(busy, failed, last finished) of every link-graph node: scheduled tasks and report refresh schedules."""
-    tasks, reports, _ = link_graph(session)
-    states = {key: (item.lease_token is not None, bool(item.last_error), item.last_run_at) for key, item in tasks.items()}
-    states.update({key: report_state(item.document, session) for key, item in reports.items()})
+def node_states(session, ids):
+    """Only load predecessors of due jobs, never unrelated task SQL or report documents."""
+    if not ids:
+        return {}
+    states = {key: (busy, bool(error), finished) for key, busy, error, finished in session.execute(
+        select(ScheduledQuery.id, ScheduledQuery.lease_token.is_not(None), ScheduledQuery.last_error, ScheduledQuery.last_run_at)
+        .where(ScheduledQuery.report_id.is_(None), ScheduledQuery.id.in_(ids)))}
+    for key, document in session.execute(select(Dashboard.id, Dashboard.document).where(Dashboard.id.in_(ids))):
+        if isinstance(document.get('refreshSchedule'), dict):
+            states[key] = report_state(document, session)
+    states.update({key: (busy, bool(error), finished) for key, busy, error, finished in session.execute(
+        select(Experiment.id, Experiment.computing, Experiment.last_error, Experiment.last_run_at)
+        .where(Experiment.id.in_(ids), Experiment.status.in_(['draft', 'running'])))})
     return states
 
 
@@ -408,17 +447,18 @@ def predecessors_done(depends_on, last_run_at, states):
 
 def due_ids(now):
     with SessionLocal() as session:
-        tasks = {item.id: item for item in session.scalars(select(ScheduledQuery))}
-        states = node_states(session)
-        due = session.scalars(select(ScheduledQuery.id).where(
+        due = session.execute(select(ScheduledQuery.id, ScheduledQuery.depends_on, ScheduledQuery.last_run_at).where(
             ScheduledQuery.report_id.is_(None), ScheduledQuery.next_run_at <= now,
             or_(ScheduledQuery.lease_until.is_(None), ScheduledQuery.lease_until <= now),
-        ).order_by(ScheduledQuery.next_run_at))
-        return [value for value in due if predecessors_done(tasks[value].depends_on, tasks[value].last_run_at, states)]
+        ).order_by(ScheduledQuery.next_run_at)).all()
+        states = node_states(session, {key for _, deps, _ in due for key in deps or []})
+        return [key for key, deps, last in due if predecessors_done(deps, last, states)]
 
 
 def report_predecessors_done(document, session):
-    return predecessors_done(document.get('refreshSchedule', {}).get('depends_on'), report_state(document, session)[2], node_states(session))
+    deps = document.get('refreshSchedule', {}).get('depends_on')
+    return not deps or predecessors_done(deps, report_state(document, session)[2], node_states(session, deps))
+
 
 # Report refresh schedules ("每日定时查询" in a report) are listed on the scheduled-tasks page with the owning report.
 def report_dataset_ids(document):
@@ -427,31 +467,46 @@ def report_dataset_ids(document):
     return list(dict.fromkeys(ids))
 
 
-def report_row(report: Dashboard, session, graph=None):
-    graph = graph if graph is not None else link_graph(session)[2]
-    plan = report.document.get('refreshSchedule')
-    ids = report_dataset_ids(report.document)
-    sources = list(session.scalars(select(DynamicSource).where(DynamicSource.dataset_id.in_(ids)))) if ids else []
-    if not plan or not sources:
-        return None
-    runs = [source for source in sources if source.last_run_at]
-    errors = [source.last_error for source in sources if source.last_error]
-    # A dataset's last_run_at is when its refresh started; the report's last run finished when the latest refresh did.
-    finished = max((source.last_run_at + timedelta(seconds=source.duration_seconds or 0) for source in runs), default=None)
-    started = active_runs.get('report:' + report.id)
-    flow_busy = session.scalar(select(ScheduledQuery.id).where(ScheduledQuery.report_id == report.id, ScheduledQuery.lease_token.is_not(None)).limit(1)) is not None
-    return {'id': report.id, 'local_id': resource_identity('report', report.id, session).number, 'name': report.name, 'schedule': plan,
-            'depends_on': [value for value in plan.get('depends_on') or [] if value in graph], 'downstream': downstream_map(graph).get(report.id, []), 'dataset_count': len(sources), 'last_run_at': utc_iso(finished),
-            'duration_seconds': sum(source.duration_seconds or 0 for source in runs) if runs else None,
-            'last_error': errors[0] if errors else None, 'running': started is not None or flow_busy or any(source.lease_token is not None for source in sources),
-            'started_at': utc_iso(started)}
+def report_row(report: Dashboard, session):
+    return next(report_rows([report], session, link_graph(session)[2]), None)
+
+
+def report_rows(reports, session, graph):
+    if not reports:
+        return
+    downstream = downstream_map(graph)
+    datasets = {report.id: report_dataset_ids(report.document) for report in reports}
+    ids = {key for keys in datasets.values() for key in keys}
+    query = select(DynamicSource.dataset_id, DynamicSource.last_run_at, DynamicSource.last_error,
+                   DynamicSource.duration_seconds, DynamicSource.lease_token).where(DynamicSource.dataset_id.in_(ids))
+    statuses = {row.dataset_id: row for row in session.execute(query)}
+    busy = set(session.scalars(select(ScheduledQuery.report_id).where(
+        ScheduledQuery.report_id.in_(datasets.keys()), ScheduledQuery.lease_token.is_not(None))))
+    numbers = dict(session.execute(select(ResourceIdentity.resource_id, ResourceIdentity.number).where(
+        ResourceIdentity.kind == 'report', ResourceIdentity.resource_id.in_(datasets.keys()))).all())
+    for report in reports:
+        plan = report.document.get('refreshSchedule')
+        sources = [statuses[key] for key in datasets[report.id] if key in statuses]
+        if not plan or not sources:
+            continue
+        runs = [source for source in sources if source.last_run_at]
+        errors = [source.last_error for source in sources if source.last_error]
+        # A dataset's last_run_at is when its refresh started; the report's last run finished when the latest refresh did.
+        finished = max((source.last_run_at + timedelta(seconds=source.duration_seconds or 0) for source in runs), default=None)
+        started = active_runs.get('report:' + report.id)
+        number = numbers[report.id] if report.id in numbers else resource_identity('report', report.id, session).number
+        yield {'id': report.id, 'local_id': number, 'name': report.name, 'schedule': plan,
+                'depends_on': [value for value in plan.get('depends_on') or [] if value in graph], 'downstream': downstream.get(report.id, []), 'dataset_count': len(sources), 'last_run_at': utc_iso(finished),
+                'duration_seconds': sum(source.duration_seconds or 0 for source in runs) if runs else None,
+                'last_error': errors[0] if errors else None, 'running': started is not None or report.id in busy or any(source.lease_token is not None for source in sources),
+                'started_at': utc_iso(started)}
 
 
 @router.get('/reports')
 def list_report_schedules():
     with SessionLocal.begin() as session:
-        graph = link_graph(session)[2]
-        return [row for row in (report_row(report, session, graph) for report in session.scalars(select(Dashboard).order_by(Dashboard.name))) if row]
+        _, reports, graph = link_graph(session)
+        return list(report_rows(sorted(reports.values(), key=lambda item: item.name), session, graph))
 
 
 class ReportScheduleToggle(BaseModel):

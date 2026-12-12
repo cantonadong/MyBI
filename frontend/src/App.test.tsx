@@ -24,7 +24,7 @@ describe("App", () => {
     vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve({ ok: true, json: async () => url.endsWith('/datasets/latest') || url.endsWith('/datasets/latest-id') ? latest : [] })));
     const { container } = render(<App />);
     expect(container.querySelectorAll('.left-panel > .field')).toHaveLength(0);
-    fireEvent.click(screen.getByRole('button', { name: '历史数据集' }));
+    fireEvent.click(screen.getByRole('button', { name: '数据集' }));
     const recent = await screen.findByRole('button', { name: /Recent import/ });
     expect(screen.getAllByTestId('recent-dataset')).toHaveLength(1);
     fireEvent.click(recent);
