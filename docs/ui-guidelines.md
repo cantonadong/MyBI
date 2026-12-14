@@ -35,7 +35,7 @@
 - `.app-shell` 网格：左侧导航 `.rail` → 工具栏 → 画布 `.workspace` → 属性栏 `.properties`。
 - 术语：第二栏叫“工具栏”，右侧栏叫“属性栏”。
 - **新的一级功能**（如数据集、报表、定时任务）：
-  1. 在 `NavigationRail` 注册模块。一级只显示 Lucide 图标，保留本地化的无障碍名称，选中加 `rail-active`，设置始终在底部。
+  1. 在 `NavigationRail` 注册模块。一级显示 Lucide 图标和名称（中文每行最多 3 字，4 字时 2 + 2；矮屏只显示图标），选中加 `rail-active`，设置始终在底部。每个二级项都有自己的图标；当前页面属于某个二级项时，一级按钮显示该二级项的图标和名称。只有一个二级项的模块不弹二级菜单；点击一级按钮直接打开第一个二级页面。
   2. 用 `panel` / 路由显示独立页面，并在 `restoreRoute`、`activePath` 和后端 `main.py` 的页面路由里登记路径；
   3. 页面容器用 `<main className="reports-page dataset-management">`，外壳类 `datasets-open`（只保留导航栏和页面区）。
 - 只属于偏好 / 配置的内容放进“设置”，不要占一级导航。
@@ -68,7 +68,7 @@
 
 ### 3.3 设置页
 - 设置分区通过悬浮菜单进入，`.settings-page` 的内容区最宽 640px，与列表页左侧对齐。
-- 悬浮二级菜单用 `.rail-flyout`，支持点击或键盘打开。选中、移出或按 Esc 后收起。当前链接用 `aria-current="page"` 和强调色标记。
+- 悬浮二级菜单用 `.rail-flyout`（每项前带 16px 图标），鼠标悬停或键盘（→ / ↓）打开，触屏点击一级按钮时同时打开。选中、移出或按 Esc 后收起。当前链接用 `aria-current="page"` 和强调色标记。
 - 每个分区一张 `.settings-card`：白底、1px 边框、9px 圆角、16px 内边距，标题 `h3` 13px；多张卡片之间 16px。
 - 页头 `.settings-heading` 和 `.reports-heading` 共用 20px 标题，最小高度 28px，按钮间距 8px。
 - 卡片内文本 / 密码输入框 280px 宽、28px 高，与下拉同边框和圆角；一组操作按钮用 `.cloud-sync-actions` 式的横排（间距 8px）。已保存的密码不回显，占位提示“已保存，留空则不修改”。

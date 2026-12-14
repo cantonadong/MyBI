@@ -976,6 +976,16 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
   // the page boots in published view and answers chart/filter queries in the browser (offlineQuery.ts).
   const exportPage = async () => {
     if (publishing) return;
+    const fileName = (name.trim() || 'report').replace(/[\\/:*?"<>|]/g, '_') + '.html';
+    // A plain download link gets renamed "name (1).html" by the browser when the file exists; the save picker keeps
+    // the name and lets the system ask to replace. It must open before any await, while the click still counts.
+    type SavePicker = (options: object) => Promise<{ createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }> }>;
+    const savePicker = (window as unknown as { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
+    let fileHandle: Awaited<ReturnType<SavePicker>> | undefined;
+    if (savePicker) {
+      try { fileHandle = await savePicker({ suggestedName: fileName, id: 'mybi-export-html', types: [{ description: 'HTML', accept: { 'text/html': ['.html'] } }] }); }
+      catch (error) { if ((error as Error).name === 'AbortError') return; }
+    }
     setPublishing(true);
     try {
       const { refreshSchedule: _schedule, datasetFolders: _folders, ...rest } = doc;
@@ -1010,10 +1020,17 @@ ${item.label}`] ?? sources.includes(item.source || '')))]; })); }, [annotations,
       const inline = (source: string) => images.reduce((result, path) => result.split(path).join(inlined.get(path)!), source);
       const title = escapeHtml(name.trim() || t('未命名报表'));
       const html = `<!doctype html><html lang="${getLocale()}" data-public-view="true"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>${inline(styles).replace(/<\/style/gi, '<\\/style')}</style></head><body><div id="root"></div><script>window.__MYBI_EXPORT__=${JSON.stringify(payload).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')}</script><script>${inline(runtime).replace(/<\/script/gi, '<\\/script')}</script></body></html>`;
-      const link = document.createElement('a');
-      link.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
-      link.download = (name.trim() || 'report').replace(/[\\/:*?"<>|]/g, '_') + '.html';
-      link.click(); window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      const blob = new Blob([html], { type: 'text/html' });
+      if (fileHandle) {
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+      } else {
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = fileName;
+        link.click(); window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      }
       setMessage(t('页面已导出'));
     } catch (error) { setMessage((error as Error).message); }
     finally { setPublishing(false); }

@@ -5,6 +5,7 @@ import {
   CirclePause, Image, LayoutDashboard, Link, ListOrdered, LoaderCircle, LockKeyhole,
   Map, Network, Pencil, Play, Plus, Redo2, Rows2PlusBottom, Rows2PlusTop, Rows3, Settings, Share2, Square, Table, Trash, Type, Undo2, Upload, User, Users, Waypoints, X,
   Archive, BadgeCheck, Calculator, FlaskConical, History, Lightbulb, Scale, Search, ShieldAlert, ShieldCheck,
+  Cable, CircleUser, FileOutput, Globe, IdCard, Languages, LayoutTemplate, LibraryBig, Monitor, Palette, Percent, Plug, Save, Split,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -16,6 +17,9 @@ const icons: Record<string, LucideIcon> = {
   sql: FileCode, user: User, roles: Users, permissions: LockKeyhole, undo: Undo2, redo: Redo2, title: Type,
   // Experiments (实验): module, discovery search, health ok / alert, decision, sample size, metric certify / deprecate.
   experiment: FlaskConical, forest: ChartNoAxesGantt, search: Search, 'health-ok': ShieldCheck, 'health-alert': ShieldAlert, decision: Scale, calculator: Calculator, certify: BadgeCheck, archive: Archive, history: History, insight: Lightbulb,
+  // Navigation sub-menu items (MyLab, users and permissions, settings sections).
+  templates: LayoutTemplate, 'metric-library': LibraryBig, 'data-source': Plug, allocation: Split, role: IdCard,
+  profile: CircleUser, 'public-access': Globe, connections: Cable, palette: Palette, formats: Percent, display: Monitor, save: Save, language: Languages, export: FileOutput,
   // Flow (定时任务) node actions: add an upstream (left) column task, add a sibling, link upstream (many into one) / downstream (one into many), run order.
   'add-upstream': Columns2PlusLeft, 'add-sibling': BetweenHorizontalEnd, 'link-upstream': Rows2PlusTop, 'link-downstream': Rows2PlusBottom, parallel: Rows3, serial: ListOrdered,
   // Run status (RunStatus): running, waiting, failed, succeeded, never run.
