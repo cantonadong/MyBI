@@ -1,4 +1,4 @@
-param([switch]$Package, [string]$MyQueryRoot = (Join-Path $PSScriptRoot '..\..\MyQuery'), [string]$LlvmBin = $env:LLVM_MINGW_BIN)
+param([switch]$Package, [string]$MyQueryRoot = (Join-Path $PSScriptRoot '..\..\MyQuery'), [string]$LlvmBin = $(if ($env:LLVM_MINGW_BIN) { $env:LLVM_MINGW_BIN } else { 'D:\Program\llvm-mingw\bin' }))
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $projectRoot
