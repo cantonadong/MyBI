@@ -4,7 +4,7 @@ A local visual report builder for Windows, with Simplified Chinese and English U
 
 ## Windows release
 
-Two packages are available for Windows 10/11 x64. Both include the Rust + Slint service manager and built web UI. Use a current Edge or Chrome browser. Running MyBI does not require PowerShell or .NET Framework.
+Two packages are available for Windows 10/11 x64. Both include the Rust service manager and built web UI. Use a current Edge or Chrome browser. Running MyBI does not require PowerShell or .NET Framework.
 
 | Package | Runtime dependencies |
 | --- | --- |

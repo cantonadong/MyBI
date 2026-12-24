@@ -1,13 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    slint_build::compile_with_config(
-        "ui/main.slint",
-        slint_build::CompilerConfiguration::new()
-            .with_style("fluent-light".into())
-            .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles),
-    )
-    .expect("compile service manager UI");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {
         let kits =

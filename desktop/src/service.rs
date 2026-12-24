@@ -23,7 +23,7 @@ use windows_sys::Win32::{
     },
     UI::{
         Shell::ShellExecuteW,
-        WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW, SW_SHOWNORMAL},
+        WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW, PostMessageW, SW_SHOWNORMAL},
     },
 };
 
@@ -60,6 +60,22 @@ pub struct Update {
     pub busy: bool,
     pub exiting: bool,
     pub error: Option<Failure>,
+}
+
+/// Hands updates to the tray window and wakes it, so that it needs no timer.
+pub struct Updates {
+    pub sender: Sender<Update>,
+    pub window: isize,
+    pub message: u32,
+}
+impl Updates {
+    fn send(&self, update: Update) -> std::result::Result<(), ()> {
+        self.sender.send(update).map_err(|_| ())?;
+        unsafe {
+            PostMessageW(self.window as _, self.message, 0, 0);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -292,7 +308,7 @@ pub fn check(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn start(root: &Path, child: &mut Option<Child>, updates: &Sender<Update>) -> Result<()> {
+fn start(root: &Path, child: &mut Option<Child>, updates: &Updates) -> Result<()> {
     if health(root)?.is_some() {
         return Ok(());
     }
@@ -430,10 +446,11 @@ fn stop(root: &Path, child: &mut Option<Child>) -> Result<()> {
     Ok(())
 }
 
-pub fn run(root: PathBuf, commands: Receiver<Action>, updates: Sender<Update>) {
+pub fn run(root: PathBuf, commands: Receiver<Action>, updates: Updates) {
     let mut child = None;
     let mut action = Some(Action::Start);
     let mut last_error = None;
+    let mut healthy_at: Option<Instant> = None;
     loop {
         let result = match action {
             Some(Action::Start) => start(&root, &mut child, &updates),
@@ -454,13 +471,27 @@ pub fn run(root: PathBuf, commands: Receiver<Action>, updates: Sender<Update>) {
         if action.is_some() {
             last_error = result.err();
         }
-        let running = match health(&root) {
-            Ok(value) => value.is_some(),
-            Err(error) => {
-                last_error = last_error.or(Some(error));
-                false
+        // Our own live process that answered recently needs no request; its exit shows without one.
+        let alive = child
+            .as_mut()
+            .is_some_and(|process| matches!(process.try_wait(), Ok(None)));
+        let recent = healthy_at.is_some_and(|at| at.elapsed() < Duration::from_secs(30));
+        let running = if action.is_none() && alive && recent {
+            true
+        } else {
+            match health(&root) {
+                Ok(value) => value.is_some(),
+                Err(error) => {
+                    last_error = last_error.or(Some(error));
+                    false
+                }
             }
         };
+        if !running {
+            healthy_at = None;
+        } else if !(action.is_none() && alive && recent) {
+            healthy_at = Some(Instant::now());
+        }
         if let Some(process) = child.as_mut() {
             if let Ok(Some(code)) = process.try_wait() {
                 if !code.success() && last_error.is_none() {

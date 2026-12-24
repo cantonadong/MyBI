@@ -37,7 +37,7 @@ MyBI 是 Windows 本地可视化报表工具：导入表格或连接数据库，
 - 图表主题、配色、默认数字显示等设置。
 - 本地管理服务默认 `http://127.0.0.1:8000`；独立公网只读监听默认端口 8001，可配置地址和端口，支持公网 IPv4 探测。
 - 公网入口限制为已发布报表及相关数据，不开放管理和评论接口；发布链接依赖服务持续运行。
-- Rust + Slint 管理器：托盘、启动/停止/重启服务、打开浏览器、单实例、复用同目录健康服务、日志及启动失败展示。
+- Rust 管理器：托盘、启动/停止/重启服务、打开浏览器、单实例、复用同目录健康服务、日志及启动失败展示。
 - Windows 普通 ZIP、含 Python 的便携 ZIP、校验和生成；另有本地自签名构建脚本。
 - 文件夹资源同步：识别数据集/报表清单、资源指纹、本机编号、所有者和更新时间，导入时重映射数据集引用；同步来的动态源仍需本机可用连接。
 
@@ -52,7 +52,7 @@ MyBI 是 Windows 本地可视化报表工具：导入表格或连接数据库，
 | 外部查询 | `ctypes` → `myquery_core.dll`，ABI 版本 2 | 与 MyQuery 共用数据库执行模块 |
 | 元数据 | SQLAlchemy；本地 SQLite，服务端可配置 PostgreSQL | 数据集、快照、连接、报表、评论、刷新租约 |
 | 导入与安全 | python-calamine、cryptography/Fernet、Windows DPAPI | Excel 读取、数据库内密码加密、共享密码保护 |
-| 桌面管理 | Rust edition 2024、Slint 1.18.1、windows-sys | 原生窗口、托盘、Windows 进程和 HTTP 管理 |
+| 桌面管理 | Rust edition 2024、windows-sys | 原生窗口、托盘、Windows 进程和 HTTP 管理 |
 | 服务部署 | Docker Compose、PostgreSQL 17、Web 代理、独立 scheduler | 服务端持久化和定时刷新 |
 
 Python 包声明支持 >=3.12；当前 Windows 发布/构建说明使用 Python 3.13 x64。版本精确信息以 `frontend/package-lock.json`、`desktop/Cargo.lock` 和 `backend/pyproject.toml` 为准；Python 依赖多为下限约束，没有等价的完整锁定文件。
@@ -92,7 +92,7 @@ MyBI.exe → Python/Uvicorn → FastAPI API + frontend/dist 静态页面
 | 连接共享与对象目录 | `connections.py`、`shared_data.py` |
 | 文件清单、原子写入、回滚、文件夹同步 | `storage.py`、`folder_sync.py` |
 | 公网配置和只读边界 | `public_access.py`、`PublicAccessSettings.tsx` |
-| 桌面服务/托盘 | `desktop/src/main.rs`、`service.rs`、`tray.rs`、`desktop/ui/` |
+| 桌面服务/托盘 | `desktop/src/main.rs`、`service.rs`、`tray.rs` |
 | 构建与打包 | `scripts/build.ps1`、`package-release.py`、`build-selfsigned.ps1` |
 
 前端表格中的文件名未写前缀时均位于 `frontend/src/`。部分字段配置组件仍定义在 `App.tsx` 内，不要假定每个组件都有独立文件。
@@ -205,3 +205,9 @@ Vite 严格使用 5173 并将 `/api` 代理至 8000。直接使用 8000 的生�
 后续完成影响功能、架构、数据兼容、构建或排障的修改时，同步更新本文件。把“源码存在”“已构建”“已测试”“用户已验收”分开记录；新增已知问题应给出代码入口和实际证据。不要写入密钥、连接密码或真实业务数据。
 
 本次只整理文档，未运行测试、构建、启动应用或验证容器/公网部署；运行时状态及各图表实际表现仍以对应环境验证为准。
+
+## 优化记录：2026-12-24 桌面管理器
+
+- 自己启动的服务进程存活时，健康检查由每 3 秒改为每 30 秒，进程退出仍在 3 秒内发现；访问日志随之减少。
+- 托盘状态由后台线程通知，取消每秒 5 次的定时器。15 秒空闲周期：管理器 28.9M → 2.9M，服务 100M → 72M。
+- 移除未使用的 Slint 依赖和旧窗口文件，管理器完整编译由约 33 秒降到约 6 秒。

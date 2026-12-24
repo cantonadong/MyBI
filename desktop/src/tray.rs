@@ -13,6 +13,7 @@ use windows_sys::Win32::{
 };
 
 const CALLBACK: u32 = WM_APP + 1;
+const UPDATED: u32 = WM_APP + 2;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -193,7 +194,7 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             match message {
-                WM_TIMER => {
+                UPDATED => {
                     (*pointer).refresh();
                     if (*pointer).state.exiting {
                         DestroyWindow(window);
@@ -210,7 +211,6 @@ unsafe extern "system" fn window_proc(
                     return 0;
                 }
                 WM_DESTROY => {
-                    KillTimer(window, 1);
                     Shell_NotifyIconW(NIM_DELETE, &(*pointer).icon);
                     PostQuitMessage(0);
                     return 0;
@@ -282,11 +282,16 @@ pub fn run(
         });
         SetWindowLongPtrW(window, GWLP_USERDATA, &mut *tray as *mut Tray as isize);
         tray.refresh();
-        if Shell_NotifyIconW(NIM_ADD, &tray.icon) == 0 || SetTimer(window, 1, 200, None) == 0 {
+        if Shell_NotifyIconW(NIM_ADD, &tray.icon) == 0 {
             let error = std::io::Error::last_os_error();
             DestroyWindow(window);
             return Err(error.into());
         }
+        let updates = service::Updates {
+            sender: updates,
+            window: window as isize,
+            message: UPDATED,
+        };
         let worker = std::thread::spawn(move || service::run(root, receiver, updates));
         let mut message = MSG::default();
         let mut result;
