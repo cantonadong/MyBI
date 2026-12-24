@@ -450,6 +450,7 @@ pub fn run(root: PathBuf, commands: Receiver<Action>, updates: Updates) {
     let mut child = None;
     let mut action = Some(Action::Start);
     let mut last_error = None;
+    let mut probe_failed = false;
     let mut healthy_at: Option<Instant> = None;
     loop {
         let result = match action {
@@ -470,6 +471,7 @@ pub fn run(root: PathBuf, commands: Receiver<Action>, updates: Updates) {
         });
         if action.is_some() {
             last_error = result.err();
+            probe_failed = false;
         }
         // Our own live process that answered recently needs no request; its exit shows without one.
         let alive = child
@@ -480,9 +482,19 @@ pub fn run(root: PathBuf, commands: Receiver<Action>, updates: Updates) {
             true
         } else {
             match health(&root) {
-                Ok(value) => value.is_some(),
+                Ok(value) => {
+                    // A failed check says nothing any more once one succeeds.
+                    if probe_failed && value.is_some() {
+                        last_error = None;
+                        probe_failed = false;
+                    }
+                    value.is_some()
+                }
                 Err(error) => {
-                    last_error = last_error.or(Some(error));
+                    if last_error.is_none() {
+                        last_error = Some(error);
+                        probe_failed = true;
+                    }
                     false
                 }
             }

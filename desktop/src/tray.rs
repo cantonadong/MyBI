@@ -34,13 +34,11 @@ impl Tray {
         let mut changed = self.icon.szTip[0] == 0;
         while let Ok(message) = self.messages.try_recv() {
             changed = true;
-            if let Some(error) = &message.error {
-                if self
-                    .state
-                    .error
-                    .as_ref()
-                    .map(|previous| (previous.key, &previous.detail))
-                    != Some((error.key, &error.detail))
+            // The box keeps handling messages while it is open, so the error counts as shown first.
+            let previous = std::mem::replace(&mut self.state, message).error;
+            if let Some(error) = self.state.error.clone() {
+                if previous.map(|previous| (previous.key, previous.detail))
+                    != Some((error.key, error.detail.clone()))
                 {
                     let language = locale(&self.root);
                     service::message_box(&format!(
@@ -50,7 +48,6 @@ impl Tray {
                     ));
                 }
             }
-            self.state = message;
         }
         if !changed {
             return;
