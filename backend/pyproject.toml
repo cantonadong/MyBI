@@ -1,6 +1,6 @@
 [project]
 name = "data-workbench-api"
-version = "1.8.31"
+version = "1.8.32"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
